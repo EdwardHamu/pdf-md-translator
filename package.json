@@ -1,0 +1,22 @@
+{
+  "name": "pdf-generic-translator",
+  "version": "1.0.0",
+  "description": "Extract PDF pages and text via MuPDF into .generic packages, then translate each page to Markdown using a multimodal Vision Agent.",
+  "type": "module",
+  "main": "src/index.mjs",
+  "bin": {
+    "pdf-generic": "./src/cli.mjs"
+  },
+  "scripts": {
+    "start": "node src/cli.mjs",
+    "pack": "node src/cli.mjs pack",
+    "render": "node src/cli.mjs render",
+    "translate": "node src/cli.mjs translate",
+    "run": "node src/cli.mjs run"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "jszip": "^3.10.1",
+    "mupdf": "1.28.6"
+  }
+}

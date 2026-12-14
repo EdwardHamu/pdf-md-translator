@@ -1,0 +1,27 @@
+{
+  "backend": "pi",
+  "input": "",
+  "workdir": "",
+  "batchSize": 5,
+  "maxEdge": 1920,
+  "overwrite": true,
+  "force": false,
+  "pageMarkers": true,
+  "targetLang": null,
+  "api": {
+    "apiKey": "",
+    "baseUrl": "https://api.openai.com/v1",
+    "model": "gpt-4o"
+  },
+  "agy": {
+    "bin": "agy",
+    "model": "",
+    "effort": "medium"
+  },
+  "pi": {
+    "bin": "pi.cmd",
+    "provider": "",
+    "model": "anthropic/claude-sonnet-4-5",
+    "thinking": "medium"
+  }
+}
