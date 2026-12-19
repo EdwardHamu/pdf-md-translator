@@ -2,4 +2,6 @@ export { inspectPdf, prepareAndPack, renderPage, renderPages, packGeneric, unpac
 export { readPdfDocument, renderPdfPage, renderPdfPages, renderPdfPageFromDocument } from "./document.mjs";
 export { convertGenericPackageToMarkdown, exportMarkdownFromPackage } from "./agent-translator.mjs";
 export { callAgyCli, callPiCli, extractJsonFromText } from "./cli-backends.mjs";
-export { loadConfigFile, resolveRuntimeOptions } from "./config.mjs";
+export { loadConfigFile, normalizeComicOptions, normalizeEpubOptions, resolveRuntimeOptions } from "./config.mjs";
+export { exportComicEpub } from "./epub.mjs";
+export { exportComicPdf } from "./comic-typeset.mjs";

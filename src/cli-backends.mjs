@@ -79,12 +79,8 @@ function runCommand(command, args, { cwd, stdinText = null, shell = false } = {}
 
     let stdout = "";
     let stderr = "";
-    child.stdout.on("data", (chunk) => {
-      stdout += chunk.toString("utf8");
-    });
-    child.stderr.on("data", (chunk) => {
-      stderr += chunk.toString("utf8");
-    });
+    child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
     child.on("error", (err) => {
       reject(new Error(`Failed to launch "${command}": ${err.message}`));
     });
@@ -138,6 +134,7 @@ export async function callAgyCli({
   model = null,
   effort = null,
   logFile = null,
+  outputSchema = OUTPUT_JSON_SCHEMA,
   agyBin = process.env.AGY_BIN || "agy",
 }) {
   const tempDir = await mkdtemp(path.join(os.tmpdir(), "pdf-agy-"));
@@ -156,7 +153,7 @@ export async function callAgyCli({
     ].join("\n");
 
     await writeFile(promptFile, fullPrompt, "utf8");
-    await writeFile(schemaFile, JSON.stringify(OUTPUT_JSON_SCHEMA, null, 2), "utf8");
+    await writeFile(schemaFile, JSON.stringify(outputSchema, null, 2), "utf8");
 
     const args = [
       "--add-dir",

@@ -1,7 +1,12 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { renderPages } from "./pdf.mjs";
-import { renderPdfPages } from "./document.mjs";
+import { PDFDocument } from "mupdf";
+import { renderPdfPageFromDocument } from "./document.mjs";
+import { recognizeComicPage } from "./comic.mjs";
+import { atomicJson, pageCheckpoints } from "./comic-stages.mjs";
+import { comicResumePlan, executionOf } from "./comic-resume.mjs";
+import { normalizeComicOptions } from "./config.mjs";
 import { callAgyCli, callPiCli, extractJsonFromText } from "./cli-backends.mjs";
 
 function buildSystemPrompt({ digest, targetLang = null }) {
@@ -53,7 +58,9 @@ async function callVisionApi({ apiKey, baseUrl, model, systemPrompt, userContent
 
   if (!response.ok) {
     const errorText = await response.text();
-    throw new Error(`Vision API error (${response.status}): ${errorText}`);
+    const error = new Error(`Vision API error (${response.status}): ${errorText}`);
+    error.status = response.status;
+    throw error;
   }
 
   const data = await response.json();
@@ -62,6 +69,52 @@ async function callVisionApi({ apiKey, baseUrl, model, systemPrompt, userContent
     throw new Error("Vision API returned empty or non-text content.");
   }
   return extractJsonFromText(messageContent);
+}
+
+function isSystemicComicError(error) {
+  for (let err = error; err; err = err.cause) {
+    if ([401, 403, 407].includes(err.status ?? err.statusCode)) return true;
+    if (err.path || /^(?:EACCES|EPERM|ENOENT|ENOSPC|EDQUOT|EIO|EROFS|EMFILE|ENFILE|ENOTDIR|EISDIR|EBUSY)$/.test(err.code)) return true;
+    if (/Failed to launch |exited with code (?:126|127|9009)\b|is not recognized as|不是内部或外部命令/i.test(err.message)) return true;
+    if (/unauthorized|forbidden|authentication (?:failed|required|error)|not (?:logged|signed) in|(?:invalid|missing|incorrect|no)[ _-]api[ _-]?key|鉴权失败|认证失败|未登录/i.test(err.message)) return true;
+    if (/exited with code .*\b(?:401|403|407)\b/is.test(err.message)) return true;
+  }
+  return false;
+}
+
+function comicReportPage(page, status, comic = {}, error = null) {
+  const { panels = [], stats = {}, recovery } = comic;
+  const { events = [], responses = [] } = recovery ?? {};
+  const regions = panels.flatMap(panel => panel.regions);
+  const uncertainIds = regions.filter(row => row.uncertain).map(row => row.id);
+  const manualReviewIds = regions.filter(row => row.uncertain || row.needsReview || row.needsManualReview).map(row => row.id);
+  return { page, status, execution: executionOf(comic), error, events, responses, uncertainIds, manualReviewIds, stats };
+}
+
+function createComicReport(logsDir, items, pendingItems) {
+  const comicReportPath = path.join(logsDir, "comic-report.json");
+  // Rebuild from the committed items, not a possibly stale report from another signature.
+  const pending = new Set(pendingItems);
+  const entries = new Map(items.map(item => [item.page, pending.has(item)
+    ? comicReportPage(item.page, "PENDING") : comicReportPage(item.page, "PROCESSED", item.comic)]));
+  const result = { comicReportPath };
+  async function save(entry) {
+    if (entry) entries.set(entry.page, entry);
+    const pages = [...entries.values()];
+    const summary = { totalPages: pages.length, processedPages: 0, failedPages: 0, pendingPages: 0,
+      recoveryEvents: 0, uncertainRegions: 0, manualReviewRegions: 0 };
+    for (const page of pages) {
+      if (page.status === "PROCESSED") summary.processedPages++;
+      else if (page.status === "FAILED") summary.failedPages++;
+      else summary.pendingPages++;
+      summary.recoveryEvents += page.events.length;
+      summary.uncertainRegions += page.uncertainIds.length;
+      summary.manualReviewRegions += page.manualReviewIds.length;
+    }
+    await atomicJson(comicReportPath, { summary, pages });
+    result.comicSummary = summary;
+  }
+  return { result, save };
 }
 
 /**
@@ -84,22 +137,24 @@ export async function convertGenericPackageToMarkdown(
     agyBin = null,
     piBin = null,
     targetLang = null,
+    mode = "document",
+    comic = {},
+    coordinateLevel = "region",
     batchSize = Number(process.env.BATCH_SIZE || 5),
-    maxEdge = Number(process.env.RENDER_MAX_EDGE || 1920),
+    maxEdge = mode === "comic" ? (comic.maxEdge ?? 4096) : Number(process.env.RENDER_MAX_EDGE || 1920),
     rendersDir = null,
     force = false,
     onProgress = null,
   } = {},
 ) {
+  if (!["document", "comic"].includes(mode)) throw new Error(`Unknown mode: ${mode}`);
+  if (!["region", "line", "word"].includes(coordinateLevel)) throw new Error("Invalid coordinateLevel");
+  const settings = mode === "comic" ? normalizeComicOptions(comic) : null;
+  if (settings) batchSize = 1;
+  if (![batchSize, maxEdge].every(n => Number.isSafeInteger(n) && n > 0)) throw new Error("Invalid batchSize or maxEdge");
   const normalizedBackend = String(backend).toLowerCase();
   if (!["api", "agy", "pi"].includes(normalizedBackend)) {
     throw new Error(`Unsupported backend "${backend}". Expected one of: api, agy, pi.`);
-  }
-
-  if (normalizedBackend === "api" && (!apiKey || apiKey === "your_api_key_here")) {
-    throw new Error(
-      "Missing OPENAI_API_KEY for 'api' backend. Set it in .env, pass --api-key, or use --backend agy / --backend pi.",
-    );
   }
 
   const resolvedDir = path.resolve(packageDir);
@@ -118,9 +173,39 @@ export async function convertGenericPackageToMarkdown(
   await mkdir(renderOutputDir, { recursive: true });
   await mkdir(logsDir, { recursive: true });
 
-  const pendingItems = force ? items : items.filter((item) => item.status !== "PROCESSED");
+  const execution = {
+    backend: normalizedBackend,
+    model: model || process.env[`${normalizedBackend === "api" ? "OPENAI" : normalizedBackend.toUpperCase()}_MODEL`] ||
+      (normalizedBackend === "api" ? "gpt-4o" : null),
+    provider: normalizedBackend === "pi" ? provider || process.env.PI_PROVIDER || null : null,
+    effort, thinking,
+  };
+  const plan = settings && comicResumePlan(items, {
+    digest: metadata.digest, settings, maxEdge, targetLang, coordinateLevel, execution, baseUrl, force,
+  });
+  const pendingItems = plan?.pendingItems ?? items.filter(item => force || item.status !== "PROCESSED" || item.comic);
+  const report = settings ? createComicReport(logsDir, items, pendingItems) : null;
+  const reusedCount = items.length - pendingItems.length;
+  let convertedCount = 0;
+  const failures = [];
+  function progress(event, page, details = {}) {
+    onProgress?.({ event, backend: normalizedBackend, batchStart: page, batchEnd: page,
+      totalPages: items.length, completedPages: reusedCount + convertedCount, reusedCount,
+      convertedCount, failedCount: failures.length, totalPending: pendingItems.length, ...details });
+  }
+  if (settings && onProgress) {
+    const byBackend = new Map();
+    for (const item of items) {
+      if (force || !plan.reusable(item)) continue;
+      const name = executionOf(item.comic)?.backend || "未知";
+      byBackend.set(name, (byBackend.get(name) ?? 0) + 1);
+    }
+    progress("plan", pendingItems[0]?.page, { byBackend: Object.fromEntries(byBackend) });
+  }
   if (pendingItems.length === 0) {
+    await report?.save();
     return {
+      ...report?.result,
       backend: normalizedBackend,
       convertedCount: 0,
       totalPages: items.length,
@@ -129,13 +214,91 @@ export async function convertGenericPackageToMarkdown(
     };
   }
 
-  const systemPrompt = buildSystemPrompt({
-    digest: metadata.digest,
-    targetLang,
-  });
+  if (normalizedBackend === "api" && (!apiKey || apiKey === "your_api_key_here")) {
+    throw new Error("Missing OPENAI_API_KEY for 'api' backend. Set it in .env, pass --api-key, or use --backend agy / --backend pi.");
+  }
 
-  let convertedCount = 0;
+  async function ask({ systemPrompt, batchPromptText, imagePaths, outputSchema, tag, pngBuffers, batch }) {
+    const common = { packageDir: resolvedDir, systemPrompt, batchPromptText, imagePaths };
+    if (normalizedBackend === "agy") {
+      return callAgyCli({ ...common, outputSchema, model: execution.model,
+        effort, logFile: path.join(logsDir, `${tag}.agy.log`), agyBin: agyBin || process.env.AGY_BIN || "agy" });
+    }
+    if (normalizedBackend === "pi") {
+      return callPiCli({ ...common, model: execution.model,
+        provider: execution.provider, thinking,
+        piBin: piBin || process.env.PI_BIN || (process.platform === "win32" ? "pi.cmd" : "pi") });
+    }
+    const userContent = [{ type: "text", text: batchPromptText }];
+    for (const [j, file] of imagePaths.entries()) {
+      const png = pngBuffers?.[j] ?? await readFile(file);
+      const label = batch ? `原页渲染图：Page ${batch[j].page}` : `图 ${j + 1}：${path.basename(file)}`;
+      userContent.push({ type: "text", text: `[${label}]` }, {
+        type: "image_url", image_url: { url: `data:image/png;base64,${png.toString("base64")}`, detail: "high" },
+      });
+    }
+    return callVisionApi({ apiKey, baseUrl, model: execution.model, systemPrompt, userContent });
+  }
+
   let previousContext = "";
+  if (settings) {
+    const pdf = new PDFDocument(await readFile(sourcePdfPath));
+    try {
+      for (const item of pendingItems) {
+        progress("start", item.page);
+        const prior = items[item.page - 2];
+        const checkpoints = pageCheckpoints({ directory: resolvedDir, page: item.page, enabled: settings.stageCache, force,
+          execution, ...plan.checkpointKeys(item) });
+        // Keep the full-page render for inspection but do not bundle all temporary crops in the ZIP.
+        const cropDir = await mkdtemp(path.join(renderOutputDir, "crops-"));
+        let result;
+        try {
+          result = await recognizeComicPage({
+            pdf, item, digest: metadata.digest, maxEdge, targetLang, settings, coordinateLevel, directory: renderOutputDir, cropDir, ask, checkpoints,
+            packageDir: resolvedDir,
+            previousContext: plan.reusable(prior) ? prior.dst.slice(-600) : "",
+          });
+        } catch (err) {
+          // Preserve the last good data, but never skip a failed forced refresh on resume.
+          if (item.status !== "PENDING") {
+            item.status = "PENDING";
+            await atomicJson(itemsPath, items);
+          }
+          const detail = err?.message ?? String(err);
+          await report.save(comicReportPage(item.page, "FAILED", { stats: checkpoints.stats, recovery: err?.recovery, execution }, detail));
+          failures.push({ page: item.page, error: err, detail });
+          const fatal = isSystemicComicError(err);
+          progress("failed", item.page, { error: detail, fatal, stats: checkpoints.stats });
+          if (fatal) {
+            throw new Error(`漫画第 ${item.page} 页：${detail}；报告：${report.result.comicReportPath}`, { cause: err });
+          }
+          continue;
+        } finally {
+          await rm(cropDir, { recursive: true, force: true });
+        }
+        item.comic = { targetLang, signature: plan.signature, execution, cachedStages: checkpoints.sources,
+          coordinateLevel, readingDirection: result.readingDirection ?? settings.readingDirection,
+          panels: result.panels, stats: result.stats, recovery: result.recovery ?? { events: [], responses: [] } };
+        item.dst = result.markdown;
+        item.status = "PROCESSED";
+        await atomicJson(itemsPath, items);
+        await checkpoints.clear();
+        await report.save(comicReportPage(item.page, item.status, item.comic));
+        convertedCount++;
+        progress("success", item.page, { stats: result.stats });
+      }
+    } finally {
+      pdf.destroy();
+    }
+    if (failures.length) {
+      const pages = failures.map(f => f.page).join(", ");
+      throw new AggregateError(failures.map(f => f.error),
+        `漫画第 ${pages} 页转换失败：${failures[0].detail}；报告：${report.result.comicReportPath}`,
+        { cause: failures[0].error });
+    }
+    return { backend: normalizedBackend, convertedCount, totalPages: items.length, itemsPath, renderOutputDir, ...report.result };
+  }
+  const systemPrompt = buildSystemPrompt({ digest: metadata.digest, targetLang });
 
   for (let i = 0; i < pendingItems.length; i += batchSize) {
     const batch = pendingItems.slice(i, i + batchSize);
@@ -166,51 +329,8 @@ export async function convertGenericPackageToMarkdown(
       : "";
     const batchPromptText = `${contextBlock}${taskLine}\n\n${pageSummaryLines.join("\n\n")}`;
 
-    let result;
     const batchTag = `batch-${batch[0].page}-${batch[batch.length - 1].page}`;
-    const agyLogFile = path.join(logsDir, `${batchTag}.agy.log`);
-    if (normalizedBackend === "agy") {
-      result = await callAgyCli({
-        packageDir: resolvedDir,
-        systemPrompt,
-        batchPromptText,
-        imagePaths,
-        model: model || process.env.AGY_MODEL || null,
-        effort,
-        logFile: agyLogFile,
-        agyBin: agyBin || process.env.AGY_BIN || "agy",
-      });
-    } else if (normalizedBackend === "pi") {
-      result = await callPiCli({
-        packageDir: resolvedDir,
-        systemPrompt,
-        batchPromptText,
-        imagePaths,
-        model: model || process.env.PI_MODEL || null,
-        provider: provider || process.env.PI_PROVIDER || null,
-        thinking,
-        piBin: piBin || process.env.PI_BIN || (process.platform === "win32" ? "pi.cmd" : "pi"),
-      });
-    } else {
-      const userContent = [{ type: "text", text: batchPromptText }];
-      for (let j = 0; j < batch.length; j++) {
-        userContent.push({ type: "text", text: `[原页渲染图：Page ${batch[j].page}]` });
-        userContent.push({
-          type: "image_url",
-          image_url: {
-            url: `data:image/png;base64,${pngBuffers[j].toString("base64")}`,
-            detail: "high",
-          },
-        });
-      }
-      result = await callVisionApi({
-        apiKey,
-        baseUrl,
-        model: model || process.env.OPENAI_MODEL || "gpt-4o",
-        systemPrompt,
-        userContent,
-      });
-    }
+    const result = await ask({ systemPrompt, batchPromptText, imagePaths, tag: batchTag, pngBuffers, batch });
 
     const pageEntries = Array.isArray(result?.pages)
       ? result.pages
@@ -243,6 +363,7 @@ export async function convertGenericPackageToMarkdown(
 
     for (const item of batch) {
       const markdown = String(byPage.get(item.page) ?? "");
+      delete item.comic;
       item.dst = markdown;
       item.status = "PROCESSED";
       convertedCount++;
@@ -352,13 +473,14 @@ export async function exportMarkdownFromPackage(
     const sourcePdfBytes = await readFile(path.join(resolvedDir, "source.pdf"));
     const imagesDir = path.join(path.dirname(resolvedOut), "images");
     await mkdir(imagesDir, { recursive: true });
-    const pngBuffers = renderPdfPages(
-      sourcePdfBytes,
-      cropTasks.map((t) => t.request),
-    );
-    for (let i = 0; i < cropTasks.length; i++) {
-      await writeFile(path.join(imagesDir, cropTasks[i].fileName), pngBuffers[i]);
-      extractedImages++;
+    const pdf = new PDFDocument(sourcePdfBytes);
+    try {
+      for (const { fileName, request } of cropTasks) {
+        await writeFile(path.join(imagesDir, fileName), renderPdfPageFromDocument(pdf, request));
+        extractedImages++;
+      }
+    } finally {
+      pdf.destroy();
     }
   }
 

@@ -44,6 +44,91 @@ function pick(...values) {
   return null;
 }
 
+const comicToggles = [
+  "detectHandwriting",
+  "detectOutsideBubbleText",
+  "detectSoundEffects",
+  "regionRecognition",
+  "tileScan",
+  "refineReviewAdditions",
+  "pixelCalibration",
+  "stageCache",
+  "secondPassReview",
+  "markUncertainText",
+];
+
+export function normalizeComicOptions(comic = {}) {
+  const readingDirection = String(comic.readingDirection ?? "auto").toLowerCase();
+  if (!["auto", "rtl", "ltr"].includes(readingDirection)) {
+    throw new Error("Invalid comic.readingDirection (--reading-direction): expected auto, rtl or ltr");
+  }
+  const refineStrategy = comic.refineStrategy ?? "auto";
+  if (typeof refineStrategy !== "string" || !["auto", "all"].includes(refineStrategy.toLowerCase())) {
+    throw new Error("Invalid comic.refineStrategy (--refine-strategy): expected auto or all");
+  }
+  const regionBatchSize = comic.regionBatchSize ?? 6;
+  if (!Number.isInteger(regionBatchSize) || regionBatchSize < 1 || regionBatchSize > 12) {
+    throw new Error("comic.regionBatchSize (--region-batch-size) must be an integer from 1 to 12");
+  }
+  const concurrency = comic.concurrency ?? 2;
+  if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 8) {
+    throw new Error("comic.concurrency (--concurrency) must be an integer from 1 to 8");
+  }
+  const options = { readingDirection, refineStrategy: refineStrategy.toLowerCase(), regionBatchSize, concurrency };
+  for (const key of comicToggles) {
+    const value = comic[key] ?? true;
+    if (typeof value !== "boolean") throw new Error(`comic.${key} must be a boolean`);
+    options[key] = value;
+  }
+  return options;
+}
+
+export function normalizeEpubOptions(epub = {}) {
+  if (!epub || typeof epub !== "object" || Array.isArray(epub)) throw new Error("epub must be an object");
+  function choice(key, allowed, flag = "") {
+    const value = epub[key] ?? allowed[0];
+    if (typeof value !== "string" || !allowed.includes(value.toLowerCase())) {
+      throw new Error(`Invalid epub.${key}${flag}: expected ${allowed.join(" or ")}`);
+    }
+    return value.toLowerCase();
+  }
+
+  const options = {
+    layout: choice("layout", ["fixed"]),
+    textSource: choice("textSource", ["original"]),
+    textMode: choice("textMode", ["transparent", "debug", "replace"], " (--text-mode)"),
+    coordinateLevel: choice("coordinateLevel", ["word", "line", "region"], " (--coordinate-level)"),
+    imageFormat: choice("imageFormat", ["png", "jpeg"]),
+    readingDirection: choice("readingDirection", ["auto", "rtl", "ltr"]),
+    imageQuality: epub.imageQuality ?? 95,
+    maxEdge: epub.maxEdge ?? 4096,
+  };
+  if (!Number.isInteger(options.imageQuality) || options.imageQuality < 1 || options.imageQuality > 100) {
+    throw new Error("epub.imageQuality must be an integer from 1 to 100");
+  }
+  if (!Number.isSafeInteger(options.maxEdge) || options.maxEdge <= 0) {
+    throw new Error("epub.maxEdge must be a positive integer");
+  }
+  for (const key of ["enabled", "autoFontSize", "autoWritingMode", "generateCover", "generateToc", "validate"]) {
+    const value = epub[key] ?? (key !== "enabled");
+    if (typeof value !== "boolean") throw new Error(`epub.${key} must be a boolean`);
+    options[key] = value;
+  }
+  for (const key of ["title", "author", "language", "out", "sourceTitle"]) {
+    const value = epub[key] ?? "";
+    if (typeof value !== "string") throw new Error(`epub.${key} must be a string`);
+    options[key] = value.trim();
+  }
+  options.language ||= "und";
+  try {
+    Intl.getCanonicalLocales(options.language);
+  } catch {
+    throw new Error("Invalid epub.language (--language): expected a language tag such as ja or zh-Hans");
+  }
+  if (options.out && !/\.epub$/i.test(options.out)) throw new Error("Expected --epub-out <output.epub>");
+  return options;
+}
+
 /**
  * 按优先级合并配置：CLI flags > config.json > .env > 默认值
  */
@@ -51,6 +136,52 @@ export function resolveRuntimeOptions(flags = {}, fileConfig = {}) {
   const backend = String(
     pick(flags.backend, fileConfig.backend, process.env.DEFAULT_BACKEND, "api"),
   ).toLowerCase();
+
+  const epubCfg = fileConfig.epub ?? {};
+  if (typeof epubCfg !== "object" || Array.isArray(epubCfg)) throw new Error("epub must be an object");
+  const epubEnabled = flags.epub ?? epubCfg.enabled ?? false;
+  const mode = String(pick(flags.mode, epubEnabled ? "comic" : fileConfig.mode, "document")).toLowerCase();
+  if (!["document", "comic"].includes(mode)) {
+    throw new Error("Invalid --mode: expected document or comic");
+  }
+  if (epubEnabled && mode !== "comic") throw new Error("--epub requires --mode comic");
+  const comicCfg = fileConfig.comic ?? {};
+  const epubRender = epubEnabled ? epubCfg : {};
+  const regionBatchSize = flags["region-batch-size"];
+  const comic = normalizeComicOptions({
+    ...comicCfg,
+    readingDirection: flags["reading-direction"] ?? epubRender.readingDirection ?? comicCfg.readingDirection,
+    refineStrategy: flags["refine-strategy"] ?? comicCfg.refineStrategy,
+    regionBatchSize: typeof regionBatchSize === "string" ? Number(regionBatchSize) : regionBatchSize ?? comicCfg.regionBatchSize,
+    concurrency: typeof flags.concurrency === "string" ? Number(flags.concurrency) : flags.concurrency ?? comicCfg.concurrency,
+    tileScan: flags["tile-scan"] ?? comicCfg.tileScan,
+    refineReviewAdditions: flags["refine-review-additions"] ?? comicCfg.refineReviewAdditions,
+    pixelCalibration: flags["pixel-calibration"] ?? comicCfg.pixelCalibration,
+    stageCache: flags["stage-cache"] ?? comicCfg.stageCache,
+  });
+  const typeset = flags.typeset ?? (!epubEnabled && mode === "comic" && (comicCfg.typeset ?? false));
+  if (typeof typeset !== "boolean") throw new Error("comic.typeset must be a boolean");
+  const edge = mode === "comic"
+    ? pick(flags["max-edge"], epubRender.maxEdge, comicCfg.maxEdge, 4096)
+    : pick(flags["max-edge"], fileConfig.maxEdge, process.env.RENDER_MAX_EDGE, 1920);
+  const maxEdge = typeof edge === "string" ? Number(edge) : edge;
+  if (!Number.isSafeInteger(maxEdge) || maxEdge <= 0) {
+    throw new Error("Invalid maxEdge (--max-edge): expected a positive integer");
+  }
+
+  const epub = normalizeEpubOptions({
+    ...epubCfg,
+    enabled: epubEnabled,
+    readingDirection: comic.readingDirection,
+    maxEdge: mode === "comic" ? maxEdge : undefined,
+    textMode: flags["text-mode"] ?? epubCfg.textMode,
+    coordinateLevel: flags["coordinate-level"] ?? epubCfg.coordinateLevel,
+    title: flags.title ?? epubCfg.title,
+    author: flags.author ?? epubCfg.author,
+    language: flags.language ?? epubCfg.language,
+    out: flags["epub-out"] ?? epubCfg.out,
+  });
+  if (flags.target === true) throw new Error("Expected --target <language>");
 
   const apiCfg = fileConfig.api ?? {};
   const agyCfg = fileConfig.agy ?? {};
@@ -69,8 +200,13 @@ export function resolveRuntimeOptions(flags = {}, fileConfig = {}) {
     workdir: pick(flags.workdir, fileConfig.workdir),
     out: pick(flags.out, fileConfig.out),
     pages: pick(flags.pages, fileConfig.pages),
-    batchSize: Number(pick(flags["batch-size"], fileConfig.batchSize, process.env.BATCH_SIZE, 5)),
-    maxEdge: Number(pick(flags["max-edge"], fileConfig.maxEdge, process.env.RENDER_MAX_EDGE, 1920)),
+    mode,
+    comic,
+    epub,
+    typeset,
+    comicOut: pick(flags["comic-out"], comicCfg.out),
+    batchSize: mode === "comic" ? 1 : Number(pick(flags["batch-size"], fileConfig.batchSize, process.env.BATCH_SIZE, 5)),
+    maxEdge,
     overwrite: Boolean(flags.overwrite ?? fileConfig.overwrite ?? false),
     force: Boolean(flags.force ?? fileConfig.force ?? false),
     includePageMarkers: Boolean(flags["page-markers"] ?? fileConfig.pageMarkers ?? false),
