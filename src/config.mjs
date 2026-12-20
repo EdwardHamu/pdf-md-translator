@@ -83,6 +83,16 @@ export function normalizeComicOptions(comic = {}) {
   return options;
 }
 
+// Execution policy only: changes must not invalidate already validated OCR.
+export function normalizeJsonRecovery(options = {}) {
+  const { retries = 1, modelRepair = true, reviewFallback = true } = options;
+  if (!Number.isInteger(retries) || retries < 0 || retries > 3) throw new Error("jsonRecovery.retries must be an integer from 0 to 3");
+  if (typeof modelRepair !== "boolean" || typeof reviewFallback !== "boolean") {
+    throw new Error("jsonRecovery.modelRepair and reviewFallback must be booleans");
+  }
+  return { retries, modelRepair, reviewFallback };
+}
+
 export function normalizeEpubOptions(epub = {}) {
   if (!epub || typeof epub !== "object" || Array.isArray(epub)) throw new Error("epub must be an object");
   function choice(key, allowed, flag = "") {
@@ -137,14 +147,33 @@ export function resolveRuntimeOptions(flags = {}, fileConfig = {}) {
     pick(flags.backend, fileConfig.backend, process.env.DEFAULT_BACKEND, "api"),
   ).toLowerCase();
 
+  const recovery = fileConfig.jsonRecovery ?? {};
+  const retries = flags["json-retries"] ?? recovery.retries;
+  const jsonRecovery = normalizeJsonRecovery({
+    retries: typeof retries === "string" && /^\d+$/.test(retries) ? Number(retries) : retries,
+    modelRepair: flags["model-json-repair"] ?? recovery.modelRepair,
+    reviewFallback: flags["review-fallback"] ?? recovery.reviewFallback,
+  });
   const epubCfg = fileConfig.epub ?? {};
   if (typeof epubCfg !== "object" || Array.isArray(epubCfg)) throw new Error("epub must be an object");
-  const epubEnabled = flags.epub ?? epubCfg.enabled ?? false;
+  // Only the standalone export-epub command opts in; legacy config must not switch modes.
+  const epubEnabled = flags.epub ?? false;
   const mode = String(pick(flags.mode, epubEnabled ? "comic" : fileConfig.mode, "document")).toLowerCase();
   if (!["document", "comic"].includes(mode)) {
     throw new Error("Invalid --mode: expected document or comic");
   }
   if (epubEnabled && mode !== "comic") throw new Error("--epub requires --mode comic");
+  const ocrCfg = fileConfig.ocrPdf ?? {};
+  if (typeof ocrCfg !== "object" || Array.isArray(ocrCfg)) throw new Error("ocrPdf must be an object");
+  const enabled = flags["ocr-pdf"] ?? ocrCfg.enabled ?? true;
+  if (typeof enabled !== "boolean") throw new Error("ocrPdf.enabled must be a boolean");
+  const level = flags["coordinate-level"] ?? ocrCfg.coordinateLevel ?? "word";
+  if (typeof level !== "string" || !["word", "line", "region"].includes(level.toLowerCase())) {
+    throw new Error("Invalid ocrPdf.coordinateLevel (--coordinate-level): expected word, line or region");
+  }
+  const out = flags["ocr-out"] ?? ocrCfg.out ?? "";
+  if (typeof out !== "string" || (out && !/\.pdf$/i.test(out.trim()))) throw new Error("Expected --ocr-out <output.pdf>");
+  const ocrPdf = { enabled: mode === "comic" && enabled && !epubEnabled, coordinateLevel: level.toLowerCase(), out: out.trim() };
   const comicCfg = fileConfig.comic ?? {};
   const epubRender = epubEnabled ? epubCfg : {};
   const regionBatchSize = flags["region-batch-size"];
@@ -202,6 +231,7 @@ export function resolveRuntimeOptions(flags = {}, fileConfig = {}) {
     pages: pick(flags.pages, fileConfig.pages),
     mode,
     comic,
+    ocrPdf,
     epub,
     typeset,
     comicOut: pick(flags["comic-out"], comicCfg.out),
@@ -209,6 +239,7 @@ export function resolveRuntimeOptions(flags = {}, fileConfig = {}) {
     maxEdge,
     overwrite: Boolean(flags.overwrite ?? fileConfig.overwrite ?? false),
     force: Boolean(flags.force ?? fileConfig.force ?? false),
+    jsonRecovery,
     includePageMarkers: Boolean(flags["page-markers"] ?? fileConfig.pageMarkers ?? false),
     extractImages: Boolean(flags["extract-images"] ?? fileConfig.extractImages ?? true),
     targetLang: flags.target === false ? null : pick(flags.target, fileConfig.targetLang),

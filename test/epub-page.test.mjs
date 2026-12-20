@@ -30,7 +30,7 @@ const spans = xhtml => Array.from(parse(xhtml).getElementsByTagName("span"), nod
   `${node.getAttribute("class")} ${node.getAttribute("style")}`);
 const text = xhtml => parse(xhtml).getElementsByTagName("body")[0].textContent;
 
-test("default transparent page has a single selectable source layer with exact whitespace and absolute pixel positions", () => {
+test("default transparent page has a single selectable source layer with exact whitespace and responsive positions", () => {
   const { xhtml, counts } = render([region]);
   assert.deepEqual(counts, { words: 2, lines: 1, regions: 0, skipped: 0 });
   assert.equal(text(xhtml), region.source);
@@ -39,7 +39,10 @@ test("default transparent page has a single selectable source layer with exact w
   assert.match(xhtml, /<img src="..\/images\/p0007.png" width="800" height="1200" alt="" \/>/);
   assert.match(xhtml, /user-select:text/);
   assert.match(xhtml, /\.transparent\{color:transparent/);
-  assert.match(spans(xhtml)[0], /word transparent.*left:160px;top:180px;width:120px;height:120px/);
+  assert.match(spans(xhtml)[0], /word transparent.*left:20%;top:15%;width:15%;height:10%/);
+  assert.match(xhtml, /\.sheet img\{[^}]*width:100%;height:auto/);
+  assert.match(xhtml, /\.sheet\{[^}]*max-width:66\.6666667vh/);
+  assert.doesNotMatch(xhtml, /html,body\{[^}]*width:\d+px/);
   assert.doesNotMatch(xhtml, /not the source|<script|<link|class="paper"/);
 });
 
@@ -83,7 +86,7 @@ test("debug spans inherit rotation and writing mode, allowing explicit line over
   Object.assign(rotated, { angle: 90, writingMode: "vertical-lr" });
   Object.assign(rotated.lines[1], { angle: -15, writingMode: "horizontal-tb" });
   const { xhtml } = render([rotated], { textMode: "debug", width: 1000, height: 1000 });
-  assert.match(spans(xhtml)[0], /word debug.*left:225px;top:125px;width:100px;height:150px.*vertical-lr.*rotate\(90deg\)/);
+  assert.match(spans(xhtml)[0], /word debug.*left:22\.5%;top:12\.5%;width:10%;height:15%.*vertical-lr.*rotate\(90deg\)/);
   assert.match(spans(xhtml)[2], /line debug.*horizontal-tb.*rotate\(-15deg\)/);
   assert.match(xhtml, /\.debug\{.*rgba/);
   assert.doesNotMatch(xhtml, /NaN|Infinity/);
@@ -92,10 +95,12 @@ test("debug spans inherit rotation and writing mode, allowing explicit line over
 test("automatic typography estimates CJK columns, explicit breaks and line spacing; switches are independent", () => {
   const tall = { ...base, box: [100, 100, 200, 700], source: "縦書き\n二列目" };
   const auto = spans(render([tall]).xhtml)[0];
-  assert.match(auto, /writing-mode:vertical-rl;.*line-height:40px/);
-  assert.doesNotMatch(auto, /font-size:16px/);
+  assert.match(auto, /writing-mode:vertical-rl;/);
+  const [, em, lineHeight] = auto.match(/font-size:([\d.]+)em;line-height:([\d.]+)/);
+  assert.ok(Math.abs(100 * Number(em) * Number(lineHeight) - 40) < 0.001);
+  assert.doesNotMatch(auto, /font-size:0\.16em/);
   const fixed = spans(render([tall], { autoFontSize: false, autoWritingMode: false }).xhtml)[0];
-  assert.match(fixed, /writing-mode:horizontal-tb;font-size:16px/);
+  assert.match(fixed, /writing-mode:horizontal-tb;font-size:0\.16em/);
   const explicit = spans(render([{ ...tall, writingMode: "vertical-lr" }], { autoWritingMode: false }).xhtml)[0];
   assert.match(explicit, /writing-mode:vertical-lr/);
 });
@@ -110,7 +115,7 @@ test("replace adds a backing only over safe white paper; never alters the image 
     const before = Buffer.from(pixmap.getPixels());
     const safe = render([entry], opts);
     assert.deepEqual(safe.counts, { words: 0, lines: 0, regions: 1, skipped: 0 });
-    assert.match(safe.xhtml, /class="paper" style="left:10px;top:10px;width:80px;height:80px"/);
+    assert.match(safe.xhtml, /class="paper" style="left:10%;top:10%;width:80%;height:80%"/);
     assert.match(safe.xhtml, /class="ocr region replace"/);
     assert.equal(text(safe.xhtml), entry.source);
     assert.deepEqual(Buffer.from(pixmap.getPixels()), before);

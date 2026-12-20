@@ -4,6 +4,8 @@ import { needsRefinement, runBatches } from "./comic-stages.mjs";
 import { scanComicTiles } from "./comic-tiles.mjs";
 import { calibrateComicBoxes } from "./comic-calibration.mjs";
 import { archiveReview, recoverReview } from "./comic-recovery.mjs";
+import { ComicJsonError, requestComicJson } from "./comic-request.mjs";
+import { normalizeJsonRecovery } from "./config.mjs";
 import { repairCoordinates, repairLines, validBox } from "./comic-coordinates.mjs";
 import { renderPdfPageFromDocument } from "./document.mjs";
 
@@ -209,10 +211,11 @@ export async function recognizeComicPage(options) {
   }
 }
 
-async function processPage({ pdf, item, digest, maxEdge, targetLang, settings, directory, cropDir, ask, previousContext, coordinateLevel = "region", checkpoints, packageDir }, recovery) {
+async function processPage({ pdf, item, digest, maxEdge, targetLang, settings, directory, cropDir, ask, previousContext, coordinateLevel = "region", checkpoints, packageDir, backend, policy = normalizeJsonRecovery() }, recovery) {
   const { page } = item;
   const stage = checkpoints?.run ?? ((_name, _input, work) => work());
   const stats = checkpoints?.stats ?? { requests: 0, cacheHits: 0 };
+  Object.assign(stats, { jsonRepairs: 0, jsonRetries: 0, jsonSplits: 0, reviewFallback: false });
   const fine = coordinateLevel === "line" || coordinateLevel === "word";
   const level = fine ? coordinateLevel : "region";
   const { layoutSchema, cropSchema } = schemas(level);
@@ -228,9 +231,9 @@ async function processPage({ pdf, item, digest, maxEdge, targetLang, settings, d
     return file;
   }
   async function request(stage, task, imagePaths, outputSchema) {
-    stats.requests++;
-    const result = await ask({ systemPrompt: stage === "tiles" ? instructions(settings, targetLang) : systemPrompt,
-      batchPromptText: `物理页码 page=${page}。${task}`, imagePaths, outputSchema, tag: `comic-${page}-${stage}` });
+    const result = await requestComicJson({ page, stage, ask, stats, backend, policy, packageDir, recovery,
+      request: { systemPrompt: stage === "tiles" ? instructions(settings, targetLang) : systemPrompt,
+        batchPromptText: `物理页码 page=${page}。${task}`, imagePaths, outputSchema, tag: `comic-${page}-${stage}` } });
     if (stage === "review" || stage.startsWith("review-retry-")) {
       await archiveReview(packageDir, page, stage, result, recovery);
     }
@@ -269,7 +272,9 @@ async function processPage({ pdf, item, digest, maxEdge, targetLang, settings, d
     const size = settings.regionBatchSize ?? 6;
     const groups = [];
     for (let start = 0; start < entries.length; start += size) groups.push(entries.slice(start, start + size));
-    await runBatches(groups, settings.concurrency ?? 1, async group => {
+    await runBatches(groups, settings.concurrency ?? 1, group => refineGroup(group, prefix));
+  }
+  async function refineGroup(group, prefix) {
       const ids = group.map(({ row }) => row.id);
       const tag = `${prefix}-${ids[0]}`;
       const panelIndex = group[0].panel;
@@ -283,7 +288,19 @@ async function processPage({ pdf, item, digest, maxEdge, targetLang, settings, d
         const shape = { pages: [{ page, regions: [exampleText(ids[0], level, [50, 70, 950, 920])] }] };
         const contextLabel = samePanel ? "分镜上下文" : `整页上下文，区域所属分镜依次为 ${group.map(e => e.panel + 1).join(",")}`;
         const task = `局部精读。第一张是${contextLabel}，其余依次是文字区域 id=${ids.join(",")} 的放大图。只转录指定区域，每个 id 恰好一次，不能串入邻字。${local}结构：${JSON.stringify(shape)}。`;
-        const result = await request(tag, task, images, cropSchema);
+        let result;
+        try {
+          result = await request(tag, task, images, cropSchema);
+        } catch (error) {
+          if (!(error instanceof ComicJsonError) || group.length === 1) throw error;
+          stats.jsonSplits++;
+          recovery.events.push({ action: "json-split", stage: tag, ids });
+          const mid = Math.ceil(group.length / 2);
+          // Each half has its own checkpoint; do not spawn extra concurrent workers.
+          const left = await refineGroup(group.slice(0, mid), `${tag}-left`);
+          const right = await refineGroup(group.slice(mid), `${tag}-right`);
+          return [...left, ...right];
+        }
         if (!Array.isArray(result.regions) || result.regions.length !== group.length) throw new Error("局部精读区域数量不匹配");
         const seen = new Set();
         return result.regions.map(row => {
@@ -296,7 +313,7 @@ async function processPage({ pdf, item, digest, maxEdge, targetLang, settings, d
         });
       });
       for (const update of updates) Object.assign(group.find(entry => entry.row.id === update.id).row, update);
-    });
+      return updates;
   }
   const initial = rows();
   const selected = settings.regionRecognition ? initial.filter(({ row }) => settings.refineStrategy !== "auto" ||
@@ -331,6 +348,17 @@ async function processPage({ pdf, item, digest, maxEdge, targetLang, settings, d
       const finalPanels = parseLayout({ panels: repaired, noText: repaired.every(p => !p.regions.length) }, targetLang, level, panels);
       return { panels: finalPanels, recovery, readingDirection:
         fine && !explicit && directions.includes(review.readingDirection) ? review.readingDirection : readingDirection };
+    }).catch(error => {
+      if (!(error instanceof ComicJsonError) || !policy.reviewFallback || !rows().some(({ row }) => row.source)) throw error;
+      // The draft was already validated. Never cache it as a successful independent review.
+      stats.reviewFallback = true;
+      const ids = [];
+      for (const { row } of rows()) {
+        row.uncertain = true;
+        ids.push(row.id);
+      }
+      recovery.events.push({ action: "review-fallback", ids, reason: error.message });
+      return { panels, readingDirection };
     });
     ({ panels, readingDirection } = outcome);
     if (outcome.recovery) Object.assign(recovery, outcome.recovery);

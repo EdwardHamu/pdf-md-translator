@@ -5,3 +5,4 @@ export { callAgyCli, callPiCli, extractJsonFromText } from "./cli-backends.mjs";
 export { loadConfigFile, normalizeComicOptions, normalizeEpubOptions, resolveRuntimeOptions } from "./config.mjs";
 export { exportComicEpub } from "./epub.mjs";
 export { exportComicPdf } from "./comic-typeset.mjs";
+export { exportOcrPdf } from "./ocr-pdf.mjs";

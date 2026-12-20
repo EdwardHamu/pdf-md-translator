@@ -10,17 +10,22 @@ import { convertGenericPackageToMarkdown, exportMarkdownFromPackage } from "./ag
 import { loadConfigFile, resolveRuntimeOptions } from "./config.mjs";
 import { exportComicPdf } from "./comic-typeset.mjs";
 import { exportComicEpub } from "./epub.mjs";
+import { exportOcrPdf } from "./ocr-pdf.mjs";
 
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 function parseArgs(argv) {
   const booleanFlags = new Set([
-    "typeset", "epub", "force", "tile-scan", "refine-review-additions", "pixel-calibration", "stage-cache",
+    "typeset", "ocr-pdf", "epub", "force", "tile-scan", "refine-review-additions", "pixel-calibration", "stage-cache",
+    "model-json-repair", "review-fallback",
   ]);
   const positionals = [];
   const flags = {};
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
+    if (arg.startsWith("--") && positionals[0] === "retry" && Object.hasOwn(flags, arg.replace(/^--(?:no-)?/, ""))) {
+      throw new Error(`Duplicate option for retry: ${arg}`);
+    }
     if (arg.startsWith("--no-")) {
       flags[arg.slice(5)] = false;
     } else if (arg.startsWith("--")) {
@@ -57,12 +62,13 @@ function printProgress(p) {
     return;
   }
   const progress = `${book} | 本轮已处理 ${convertedCount + failedCount}/${totalPending}（成功 ${convertedCount}，失败 ${failedCount}）`;
+  const recovery = `JSON 修复 ${stats?.jsonRepairs ?? 0}，重试 ${stats?.jsonRetries ?? 0}，拆分 ${stats?.jsonSplits ?? 0}，复核回退 ${Number(stats?.reviewFallback ?? 0)}`;
   if (event === "failed") {
     const reason = p.error.replace(/\s+/g, " ").slice(0, 220);
-    console.error(`[失败] 第 ${page} 页 | ${reason} | ${progress} | ${p.fatal ? "系统错误，停止处理" : "已记录，继续处理其余页面"}`);
+    console.error(`[失败] 第 ${page} 页 | ${reason} | ${progress} | ${p.fatal ? "系统错误，停止处理" : "已记录，继续处理其余页面"}\n  ${recovery}`);
     return;
   }
-  console.error(`[成功] 第 ${page} 页 | ${progress}\n  请求 ${stats.requests}，缓存命中 ${stats.cacheHits}，精读 ${stats.refined} 区，分块新增 ${stats.tileAdditions}，复核新增 ${stats.reviewAdditions}，恢复 ${stats.restored} 框，校准 ${stats.calibrated} 框`);
+  console.error(`[成功] 第 ${page} 页 | ${progress}\n  请求 ${stats.requests}，缓存命中 ${stats.cacheHits}，精读 ${stats.refined} 区，分块新增 ${stats.tileAdditions}，复核新增 ${stats.reviewAdditions}，恢复 ${stats.restored} 框，校准 ${stats.calibrated} 框，${recovery}`);
 }
 
 function printComicSummary({ comicSummary, comicReportPath }) {
@@ -72,7 +78,7 @@ function printComicSummary({ comicSummary, comicReportPath }) {
 }
 
 function printHelp() {
-  console.log(`pdf-generic-translator — PDF 提取封装 .generic 与多模态 Agent 转 Markdown 工具
+  console.log(`pdf-generic-translator — 漫画双层 OCR PDF 与文档 Markdown 转换工具
 
 用法:
   node src/cli.mjs inspect [<input.pdf>] [--config <config.json>]
@@ -90,31 +96,34 @@ function printHelp() {
   node src/cli.mjs convert <package_dir> [--mode document|comic] [--config <config.json>] [--backend api|agy|pi] [--model <model>] [--batch-size 5] [--max-edge <像素>] [--force] [--target <目标语言>]
       调用多模态 Agent（支持 OpenAI API、本地 agy CLI、本地 pi CLI），结合原页渲染图将每页转换为 Markdown（默认不翻译）。
 
+  node src/cli.mjs retry <package_dir> [--pages 43,53,132-134] [--backend api|agy|pi] [--config <config.json>]
+      仅重试漫画失败页；--pages 显式指定页码时可包含已完成页。请沿用原转换配置（如 --coordinate-level、--target）。
+      不支持 --force、--overwrite 或 --repack。仅更新工作包，全书完成后请用 export-ocr-pdf 或 run 生成双层 PDF。
+
   node src/cli.mjs export-md <package_dir> [--out <output.md>] [--page-markers] [--no-extract-images]
       将已转换的包内每页 Markdown 合并导出为单个 .md 文件，并自动从 source.pdf 裁剪插图到 images/ 目录。
 
   node src/cli.mjs export-comic <package_dir> --out <output.pdf> [--max-edge 4096]
       从已翻译的漫画包独立导出排版 PDF，不调用模型。
 
-  node src/cli.mjs export-epub <package_dir> --out <output.epub> [--text-mode transparent|debug|replace]
-      从已有漫画包的原文 OCR 独立导出固定版式 EPUB 3，不调用模型。
+  node src/cli.mjs export-ocr-pdf <package_dir> --out <output.pdf> [--coordinate-level word|line|region]
+      从已识别的漫画包导出双层 PDF（原页 + 可搜索的原文文字层），不调用模型，不覆盖已有文件。
 
-  node src/cli.mjs run [<input.pdf>] [--mode document|comic] [--epub] [--epub-out <output.epub>] [--config <config.json>] [--backend api|agy|pi] [--workdir <dir>] [--batch-size 5] [--overwrite] [--force] [--target <目标语言>] [--typeset] [--comic-out <output.pdf>]
-      一键执行完整流程：pack -> unpack -> convert -> export-md -> repack（默认不翻译）。
+  node src/cli.mjs export-epub <package_dir> --out <output.epub> [--text-mode transparent|debug|replace]
+      仅为兼容旧版保留的独立 EPUB 导出，不调用模型。
+
+  node src/cli.mjs run [<input.pdf>] [--mode document|comic] [--no-ocr-pdf] [--ocr-out <output.pdf>] [--config <config.json>] [--backend api|agy|pi] [--workdir <dir>] [--batch-size 5] [--overwrite] [--force] [--target <目标语言>] [--typeset] [--comic-out <output.pdf>]
+      漫画模式默认直接生成 work/book.comic/book.ocr.pdf，不导出 EPUB、Markdown 或回封结果包。
+      --ocr-out 指定新的双层 PDF 路径（不覆盖已有文件）；--no-ocr-pdf 关闭自动导出。
+      文档模式执行 pack -> unpack -> convert -> export-md -> repack。
       若已在 config.json 中配置好 input/backend/model 等参数，可直接运行: node src/cli.mjs run
       漫画翻译排版示例: node src/cli.mjs run book.pdf --mode comic --reading-direction rtl --target 中文 --typeset
       --typeset（或 comic.typeset: true）额外输出 book.comic.pdf，--no-typeset 可关闭。
-      --out 指定 Markdown 路径；开启排版时也可用 --out <文件.pdf> 指定 PDF 路径。
+      --out <文件.md> 或 --typeset 同时导出 Markdown；开启排版时可用 --out <文件.pdf> 指定排版 PDF 路径。
+      run / convert / retry 均可用 --coordinate-level word|line|region 指定原文坐标粒度（默认 word）。
 
-  EPUB 选项:
-      node src/cli.mjs run book.pdf --mode comic --epub --title 书名 --language ja --author 作者
-      --epub 启用漫画原文 OCR，不改变翻译设置。EPUB 文字层始终使用原文，不包含译文。
-      run 额外导出 work/book.comic/book.epub；--epub-out <output.epub> 自定义路径，不覆盖已有文件。
-      convert --epub 准备 OCR 数据但不导出 EPUB；--no-epub 可关闭配置中的 EPUB 功能。
-      --text-mode transparent|debug|replace 文字层模式（默认 transparent）。
-      --coordinate-level word|line|region 原文坐标粒度（默认 word）。
-      --title <书名> --language <语言标签> --author <作者> 设置元数据（语言默认 und）。
-      export-epub 也支持上述文字层、坐标、元数据以及 --reading-direction 和 --max-edge 选项。
+  run / convert / retry 漫画 JSON 恢复选项:
+      --json-retries <N> 设置 JSON 重试次数；--no-model-json-repair 关闭模型修复；--no-review-fallback 关闭复核回退。
 
   run / convert 选项:
       --mode document（默认）按批转换，长边默认 1920；--mode comic 逐页转换，长边默认 4096。
@@ -150,6 +159,26 @@ function parsePageRange(spec, totalPages) {
       const p = Number(trimmed);
       if (p >= 1 && p <= totalPages) pages.add(p);
     }
+  }
+  return [...pages].sort((a, b) => a - b);
+}
+
+function parseRetryPages(spec) {
+  if (spec === undefined) return "failed";
+  const invalid = new Error("Invalid --pages: expected positive page numbers or ascending ranges (e.g. 43,53,132-134)");
+  if (typeof spec !== "string") throw invalid;
+  const pages = new Set();
+  let expanded = 0;
+  for (const part of spec.split(",")) {
+    const match = /^(\d+)(?:\s*-\s*(\d+))?$/.exec(part.trim());
+    if (!match) throw invalid;
+    const start = Number(match[1]);
+    const end = Number(match[2] ?? match[1]);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start) throw invalid;
+    // Bound expansion before the converter checks the actual package page count.
+    expanded += end - start + 1;
+    if (expanded > 1_000_000) throw new Error("Invalid --pages: selection too large");
+    for (let page = start; page <= end; page++) pages.add(page);
   }
   return [...pages].sort((a, b) => a - b);
 }
@@ -223,6 +252,29 @@ async function listPiModels(piBin, search = "") {
   });
 }
 
+function conversionOptions(opts) {
+  return {
+    mode: opts.mode,
+    coordinateLevel: opts.ocrPdf.coordinateLevel,
+    comic: opts.comic,
+    jsonRecovery: opts.jsonRecovery,
+    backend: opts.backend,
+    apiKey: opts.apiKey,
+    baseUrl: opts.baseUrl,
+    model: opts.model,
+    provider: opts.provider,
+    effort: opts.effort,
+    thinking: opts.thinking,
+    agyBin: opts.agyBin,
+    piBin: opts.piBin,
+    targetLang: opts.targetLang,
+    batchSize: opts.batchSize,
+    maxEdge: opts.maxEdge,
+    force: opts.force,
+    onProgress: printProgress,
+  };
+}
+
 async function main() {
   const { command, args, flags } = parseArgs(process.argv.slice(2));
   if (!command || command === "help" || flags.help) {
@@ -234,7 +286,25 @@ async function main() {
     typeof flags.config === "string" ? flags.config : null,
     PROJECT_ROOT,
   );
-  if (command === "export-comic") flags.mode = "comic";
+  if (command === "retry") {
+    // A misspelled selector must not silently retry every failed page.
+    const allowed = new Set([
+      "pages", "mode", "config", "backend", "model", "api-key", "base-url", "provider", "thinking", "effort", "pi-bin", "agy-bin",
+      "target", "batch-size", "max-edge", "coordinate-level", "reading-direction", "concurrency", "region-batch-size",
+      "refine-strategy", "tile-scan", "refine-review-additions", "pixel-calibration", "stage-cache",
+      "json-retries", "model-json-repair", "review-fallback",
+    ]);
+    for (const key of Object.keys(flags)) {
+      if (!allowed.has(key)) throw new Error(`retry cannot be used with --${key}`);
+    }
+    if (flags.mode !== undefined && String(flags.mode).toLowerCase() !== "comic") throw new Error("retry requires --mode comic");
+    if (args.length > 1) throw new Error("Expected retry <package_dir> [--pages 43,53,132-134]");
+    flags.mode = "comic";
+  }
+  if (command === "export-comic" || command === "export-ocr-pdf") flags.mode = "comic";
+  if (command !== "export-epub" && (flags.epub || flags["epub-out"] !== undefined)) {
+    throw new Error("--epub/--epub-out 已停用；请用 --mode comic 和 --ocr-out <output.pdf> 生成双层 PDF，或单独运行 export-epub。");
+  }
   if (command === "export-epub") {
     if (flags.epub === false) throw new Error("export-epub cannot be used with --no-epub");
     flags.epub = true;
@@ -316,30 +386,20 @@ async function main() {
     return;
   }
 
-  if (command === "convert" || command === "translate") {
+  if (command === "convert" || command === "translate" || command === "retry") {
     const packageDir = args[0];
     if (!packageDir) throw new Error("Missing <package_dir>");
     if (configPath) console.error(`[Config] ${configPath}`);
-    const result = await convertGenericPackageToMarkdown(packageDir, {
-      mode: opts.mode,
-      coordinateLevel: opts.epub.enabled ? opts.epub.coordinateLevel : "region",
-      comic: opts.comic,
-      backend: opts.backend,
-      apiKey: opts.apiKey,
-      baseUrl: opts.baseUrl,
-      model: opts.model,
-      provider: opts.provider,
-      effort: opts.effort,
-      thinking: opts.thinking,
-      agyBin: opts.agyBin,
-      piBin: opts.piBin,
-      targetLang: opts.targetLang,
-      batchSize: opts.batchSize,
-      maxEdge: opts.maxEdge,
-      force: opts.force,
-      onProgress: printProgress,
-    });
+    const options = conversionOptions(opts);
+    if (command === "retry") {
+      options.retryPages = parseRetryPages(flags.pages);
+      options.force = false;
+    }
+    const result = await convertGenericPackageToMarkdown(packageDir, options);
     printComicSummary(result);
+    if (command === "retry") {
+      console.error(`本轮重试成功 ${result.convertedCount} 页。仅更新工作包；全书成功完成后，请使用 export-ocr-pdf 或 run 生成双层 PDF。`);
+    }
     console.log(JSON.stringify(result, null, 2));
     return;
   }
@@ -352,6 +412,19 @@ async function main() {
     const outputPath = path.resolve(output);
     await assertNewOutput(outputPath, "EPUB", "Choose a new --out.");
     const result = await exportComicEpub(packageDir, outputPath, opts.epub);
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+
+  if (command === "export-ocr-pdf") {
+    const packageDir = args[0];
+    if (!packageDir) throw new Error("Missing <package_dir>");
+    const output = flags.out ?? opts.ocrPdf.out;
+    if (typeof output !== "string" || !/\.pdf$/i.test(output)) throw new Error("Expected --out <output.pdf>");
+    const outputPath = path.resolve(output);
+    await assertSafeOutput(outputPath, path.join(packageDir, "source.pdf"));
+    await assertNewOutput(outputPath, "OCR PDF", "Choose a new --out.");
+    const result = await exportOcrPdf(packageDir, outputPath, { coordinateLevel: opts.ocrPdf.coordinateLevel });
     console.log(JSON.stringify(result, null, 2));
     return;
   }
@@ -387,6 +460,9 @@ async function main() {
     if (configPath) console.error(`[Config] ${configPath}`);
 
     const isComic = opts.mode === "comic";
+    if (!isComic && (flags["ocr-out"] !== undefined || flags["ocr-pdf"])) {
+      throw new Error("--ocr-out and --ocr-pdf require --mode comic");
+    }
     if (opts.typeset && (!isComic || typeof opts.targetLang !== "string" || !opts.targetLang.trim())) {
       throw new Error("--typeset requires --mode comic and --target <language> (e.g. --target 中文)");
     }
@@ -397,23 +473,29 @@ async function main() {
     const unpackedDir = path.join(workDir, "package");
     const convertedGenericPath = path.join(workDir, `${baseName}.markdown.pdf.generic`);
     const pdfOut = opts.typeset && /\.pdf$/i.test(opts.out) ? opts.out : null;
-    const outMdPath = opts.out && !pdfOut ? path.resolve(opts.out) : path.join(workDir, `${baseName}.md`);
+    const outMdPath = opts.out && !pdfOut
+      ? path.resolve(opts.out)
+      : (!isComic || opts.typeset ? path.join(workDir, `${baseName}.md`) : null);
     const comicPdfPath = opts.typeset
       ? path.resolve(pdfOut || opts.comicOut || path.join(workDir, `${baseName}.comic.pdf`))
       : null;
-    const epubPath = opts.epub.enabled
-      ? path.resolve(opts.epub.out || path.join(workDir, `${baseName}.epub`))
+    const ocrPdfPath = opts.ocrPdf.enabled
+      ? path.resolve(opts.ocrPdf.out || path.join(workDir, `${baseName}.ocr.pdf`))
       : null;
     const packageSource = path.join(unpackedDir, "source.pdf");
-    await assertSafeOutput(outMdPath, input, packageSource);
+    if (outMdPath) {
+      await assertSafeOutput(outMdPath, input, packageSource);
+      if (isComic && /\.pdf$/i.test(outMdPath)) throw new Error("Use --ocr-out <output.pdf> for OCR PDF or --out <output.md> for Markdown");
+    }
     if (comicPdfPath) {
       if (!/\.pdf$/i.test(comicPdfPath)) throw new Error("Expected --comic-out <output.pdf>");
       await assertSafeOutput(comicPdfPath, input, packageSource);
       await assertNewOutput(comicPdfPath, "PDF", "Choose a new --comic-out or use --no-typeset.");
     }
-    if (epubPath) {
-      if (!path.relative(outMdPath, epubPath)) throw new Error("--out and --epub-out must be different paths");
-      await assertNewOutput(epubPath, "EPUB", "Choose a new --epub-out or use --no-epub.");
+    if (ocrPdfPath) {
+      if (comicPdfPath && !path.relative(comicPdfPath, ocrPdfPath)) throw new Error("--comic-out and --ocr-out must be different paths");
+      await assertSafeOutput(ocrPdfPath, input, packageSource);
+      await assertNewOutput(ocrPdfPath, "OCR PDF", "Choose a new --ocr-out or use --no-ocr-pdf.");
     }
 
     const resumeCheck = await detectResumePackage(input, unpackedDir);
@@ -447,35 +529,26 @@ async function main() {
     }
 
     console.error(
-      `[3/5] 多模态 Agent (${opts.backend}${opts.model ? ` / ${opts.model}` : ""}) 结合渲染图转换为 Markdown (${pagesCount} 页)...`,
+      `[3/5] 多模态 Agent (${opts.backend}${opts.model ? ` / ${opts.model}` : ""}) ${isComic ? "漫画 OCR 识别" : "结合渲染图转换为 Markdown"} (${pagesCount} 页)...`,
     );
-    const conversion = await convertGenericPackageToMarkdown(unpackedDir, {
-      mode: opts.mode,
-      coordinateLevel: opts.epub.enabled ? opts.epub.coordinateLevel : "region",
-      comic: opts.comic,
-      backend: opts.backend,
-      apiKey: opts.apiKey,
-      baseUrl: opts.baseUrl,
-      model: opts.model,
-      provider: opts.provider,
-      effort: opts.effort,
-      thinking: opts.thinking,
-      agyBin: opts.agyBin,
-      piBin: opts.piBin,
-      targetLang: opts.targetLang,
-      batchSize: opts.batchSize,
-      maxEdge: opts.maxEdge,
-      force: opts.force,
-      onProgress: printProgress,
-    });
+    const conversion = await convertGenericPackageToMarkdown(unpackedDir, conversionOptions(opts));
 
     printComicSummary(conversion);
-    console.error(`[4/5] 自动导出合并 Markdown（含插图裁剪）: ${outMdPath}`);
-    const exported = await exportMarkdownFromPackage(unpackedDir, outMdPath, {
-      includePageMarkers: opts.includePageMarkers,
-      extractImages: opts.extractImages,
-      imageMaxEdge: opts.maxEdge,
-    });
+    let ocrPdfReport;
+    if (ocrPdfPath) {
+      console.error(`[4/5] 导出双层 OCR PDF: ${ocrPdfPath}`);
+      ocrPdfReport = await exportOcrPdf(unpackedDir, ocrPdfPath, { coordinateLevel: opts.ocrPdf.coordinateLevel });
+    }
+
+    let exported;
+    if (outMdPath) {
+      console.error(`[4/5] 自动导出合并 Markdown（含插图裁剪）: ${outMdPath}`);
+      exported = await exportMarkdownFromPackage(unpackedDir, outMdPath, {
+        includePageMarkers: opts.includePageMarkers,
+        extractImages: opts.extractImages,
+        imageMaxEdge: opts.maxEdge,
+      });
+    }
 
     let comicReport;
     if (comicPdfPath) {
@@ -484,14 +557,12 @@ async function main() {
       console.error(`  -> 已嵌字 ${comicReport.typeset}/${comicReport.regions}，保留原画 ${comicReport.skipped.length} 处（见 comicReport.skipped）`);
     }
 
-    let epubReport;
-    if (epubPath) {
-      console.error(`[4/5] 导出漫画原文 EPUB 3: ${epubPath}`);
-      epubReport = await exportComicEpub(unpackedDir, epubPath, { ...opts.epub, sourceTitle: baseName });
+    if (!isComic) {
+      console.error(`[5/5] 回封含 Markdown 结果的 .generic 包: ${convertedGenericPath}`);
+      await packGeneric(unpackedDir, convertedGenericPath, { overwrite: true });
+    } else {
+      console.error(`[5/5] 漫画处理完成，保留工作包: ${unpackedDir}`);
     }
-
-    console.error(`[5/5] 回封含 Markdown 结果的 .generic 包: ${convertedGenericPath}`);
-    await packGeneric(unpackedDir, convertedGenericPath, { overwrite: true });
 
     console.log(
       JSON.stringify(
@@ -502,17 +573,17 @@ async function main() {
           comicReportPath: conversion.comicReportPath,
           comicPdfOutput: comicPdfPath,
           comicReport,
-          epubOutput: epubPath,
-          epubReport,
+          ocrPdfOutput: ocrPdfPath,
+          ocrPdfReport,
           backend: opts.backend,
           model: opts.model,
           digest,
           pages: pagesCount,
-          exportedPages: exported.exportedPages,
-          extractedImages: exported.extractedImages,
+          exportedPages: exported?.exportedPages,
+          extractedImages: exported?.extractedImages,
           genericPackage: genericPath,
-          markdownGenericPackage: convertedGenericPath,
-          markdownOutput: exported.outputPath,
+          markdownGenericPackage: isComic ? null : convertedGenericPath,
+          markdownOutput: exported?.outputPath ?? null,
         },
         null,
         2,

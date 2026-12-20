@@ -11,7 +11,11 @@ test("EPUB defaults match the example and do not affect ordinary runs", async ()
   assert.equal(defaults.textSource, "original");
   assert.equal(defaults.textMode, "transparent");
   assert.equal(defaults.coordinateLevel, "word");
-  assert.deepEqual(resolveRuntimeOptions({}, example).epub, defaults);
+  const opts = resolveRuntimeOptions({}, example);
+  assert.deepEqual(opts.epub, defaults);
+  assert.equal(opts.mode, "comic");
+  assert.deepEqual(opts.ocrPdf, { enabled: true, coordinateLevel: "word", out: "" });
+  assert.deepEqual(example.ocrPdf, opts.ocrPdf);
 });
 
 test("translation defaults to off and CLI target flags override config in every mode", () => {
@@ -25,7 +29,7 @@ test("translation defaults to off and CLI target flags override config in every 
   }
 });
 
-test("--epub implies comic OCR and keeps original text even when translating", () => {
+test("standalone EPUB export implies comic OCR and keeps original text even when translating", () => {
   const config = { mode: "document", targetLang: "中文", comic: { typeset: true, readingDirection: "rtl", maxEdge: 3200 } };
   const opts = resolveRuntimeOptions({ epub: true }, config);
   assert.equal(opts.mode, "comic");
@@ -46,7 +50,7 @@ test("EPUB CLI overrides, shared rendering settings and --no-epub", () => {
     epub: { enabled: true, textMode: "replace", title: "old", imageFormat: "jpeg", validate: false },
   };
   const opts = resolveRuntimeOptions({
-    "reading-direction": "ltr", "max-edge": "3000", "text-mode": "debug", "coordinate-level": "line",
+    epub: true, "reading-direction": "ltr", "max-edge": "3000", "text-mode": "debug", "coordinate-level": "line",
     "epub-out": "custom.epub", title: "漫画", author: "作者", language: "ja",
   }, config);
   assert.equal(opts.mode, "comic");
@@ -59,10 +63,26 @@ test("EPUB CLI overrides, shared rendering settings and --no-epub", () => {
     readingDirection: "ltr", maxEdge: 3000, textMode: "debug", coordinateLevel: "line",
     out: "custom.epub", title: "漫画", author: "作者", language: "ja",
   });
-  const off = resolveRuntimeOptions({ epub: false }, config);
+  const off = resolveRuntimeOptions({}, config);
   assert.equal(off.epub.enabled, false);
   assert.equal(off.mode, "document");
   assert.equal(off.targetLang, "es");
+});
+
+test("comic OCR PDF is independent of legacy EPUB settings and export toggles", () => {
+  const config = { mode: "comic", epub: { enabled: true, coordinateLevel: "region" } };
+  const opts = resolveRuntimeOptions({}, config);
+  assert.equal(opts.epub.enabled, false);
+  assert.deepEqual(opts.ocrPdf, { enabled: true, coordinateLevel: "word", out: "" });
+  assert.equal(resolveRuntimeOptions({ mode: "document" }, config).ocrPdf.enabled, false);
+  config.ocrPdf = { enabled: false, coordinateLevel: "line", out: "book.pdf" };
+  assert.deepEqual(resolveRuntimeOptions({}, config).ocrPdf, config.ocrPdf);
+  assert.deepEqual(resolveRuntimeOptions({ "ocr-pdf": true, "coordinate-level": "region", "ocr-out": "new.pdf" }, config).ocrPdf,
+    { enabled: true, coordinateLevel: "region", out: "new.pdf" });
+  for (const flags of [{ "coordinate-level": true }, { "coordinate-level": "char" }, { "ocr-out": "out.epub" }, { "ocr-out": true }]) {
+    assert.throws(() => resolveRuntimeOptions(flags, config), /--coordinate-level|--ocr-out/);
+  }
+  assert.throws(() => resolveRuntimeOptions({}, { ocrPdf: { enabled: "yes" } }), /ocrPdf.enabled/);
 });
 
 test("invalid EPUB settings fail before conversion", () => {

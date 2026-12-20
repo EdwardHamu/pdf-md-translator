@@ -73,7 +73,7 @@ test("CLI run: whole page → panel and crop → review adds missed text → bil
   assert.deepEqual(result.comicReport.skipped.map(entry => entry.reason), ["uncertain"]);
   await assert.rejects(run("--typeset", "--force"), /PDF already exists/);
   assert.deepEqual(await readFile(path.join(cwd, "source.pdf")), bytes);
-  assert.equal(JSON.parse((await run()).stdout).mode, "resume");
+  assert.equal(JSON.parse((await run("--no-ocr-pdf")).stdout).mode, "resume");
   assert.equal(calls.length, 3);
 });
 

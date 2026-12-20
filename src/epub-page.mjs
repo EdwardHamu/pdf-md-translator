@@ -48,7 +48,8 @@ function orientation(node, parent, text, width, height, auto) {
   return { angle, cos, sin, mode };
 }
 
-function runs(region, level, width, height, auto) {
+// Shared by fixed-layout XHTML and PDF: use the finest complete, source-aligned segmentation.
+export function originalTextRuns(region, level, width, height, auto = true) {
   const direction = orientation(region, null, region.source, width, height, auto);
   const lines = level !== "region" && align(region.source, region.box, region.lines);
   if (!lines) return [{ level: "region", box: region.box, text: region.source, direction }];
@@ -60,8 +61,13 @@ function runs(region, level, width, height, auto) {
   });
 }
 
-const px = n => `${Number(n.toFixed(3))}px`;
-const position = (x, y, w, h) => `left:${px(x)};top:${px(y)};width:${px(w)};height:${px(h)}`;
+const decimal = n => Number(n.toFixed(7));
+// Keep all overlays in the image's coordinate system, even in readers that
+// ignore FXL viewport dimensions and lay out XHTML at the window size.
+function position(x, y, w, h, width, height) {
+  return `left:${decimal(100 * x / width)}%;top:${decimal(100 * y / height)}%;` +
+    `width:${decimal(100 * w / width)}%;height:${decimal(100 * h / height)}%`;
+}
 
 // Approximate advances in ems: EPUB readers supply their own fonts. Keep the
 // Unicode source intact and let CSS wrap coarse regions, not individual words.
@@ -123,8 +129,9 @@ function layout({ text, box, direction, level }, width, height, autoSize) {
   // Leave room for rounding and reader-specific glyph metrics.
   fit *= 0.95;
   const size = autoSize ? fit : 16;
-  const style = [position(x + (w - cw) / 2, y + (h - ch) / 2, cw, ch),
-    `-webkit-writing-mode:${mode}`, `writing-mode:${mode}`, `font-size:${px(size)}`, `line-height:${px(block / count)}`];
+  const style = [position(x + (w - cw) / 2, y + (h - ch) / 2, cw, ch, width, height),
+    `-webkit-writing-mode:${mode}`, `writing-mode:${mode}`, `font-size:${decimal(size / 100)}em`,
+    `line-height:${decimal(block / count / size)}`];
   if (angle) style.push(`transform:rotate(${angle}deg)`);
   return { level, text, style: style.join(";"), readable: size >= 8 && size <= fit };
 }
@@ -181,7 +188,7 @@ export function renderEpubPage({ item, width, height, imageHref, language = "und
   const backing = [], spans = [];
   for (const [i, region] of regions.entries()) {
     const rect = rects[i];
-    const parts = region.source.trim() ? runs(region, coordinateLevel, width, height, autoWritingMode)
+    const parts = region.source.trim() ? originalTextRuns(region, coordinateLevel, width, height, autoWritingMode)
       .map(run => layout(run, width, height, autoFontSize)) : [];
     let mode = textMode;
     if (mode === "replace") {
@@ -192,7 +199,7 @@ export function renderEpubPage({ item, width, height, imageHref, language = "und
         counts.skipped++;
       } else {
         const [x, y, r, b] = rect;
-        backing.push(`<div class="paper" style="${position(x, y, r - x, b - y)}"></div>`);
+        backing.push(`<div class="paper" style="${position(x, y, r - x, b - y, width, height)}"></div>`);
       }
     }
     for (const { level, style, text } of parts) {
@@ -207,10 +214,12 @@ export function renderEpubPage({ item, width, height, imageHref, language = "und
 <title>Page ${xml(item.page)}</title>
 <meta name="viewport" content="width=${width}, height=${height}" />
 <style type="text/css">
-html,body{margin:0;padding:0;width:${width}px;height:${height}px;overflow:hidden}
-body{position:relative;font-family:sans-serif}
-img,.paper,.ocr{position:absolute}
-img{left:0;top:0;pointer-events:none;-webkit-user-select:none;user-select:none}
+html,body{margin:0;padding:0;width:100%;height:100%}
+body{display:flex;align-items:center;justify-content:center;font-family:sans-serif}
+.sheet{position:relative;margin:0 auto;width:100%;max-width:${decimal(100 * width / height)}vh;overflow:hidden;font-size:${decimal(10000 / width)}vw;-webkit-text-size-adjust:none;text-size-adjust:none}
+@media (min-aspect-ratio:${width}/${height}){.sheet{font-size:${decimal(10000 / height)}vh}}
+.sheet img{display:block;position:static;width:100%;height:auto;max-width:100%;max-height:none;margin:0;padding:0;pointer-events:none;-webkit-user-select:none;user-select:none}
+.paper,.ocr{position:absolute}
 .paper{background:#fff}
 .ocr{white-space:pre;text-align:center;transform-origin:center;-webkit-user-select:text;user-select:text}
 .region{white-space:pre-wrap;word-break:break-all}
@@ -220,7 +229,7 @@ img{left:0;top:0;pointer-events:none;-webkit-user-select:none;user-select:none}
 .ocr::selection{background:rgba(40,130,255,.4)}
 </style>
 </head>
-<body><img src="${xml(imageHref)}" width="${width}" height="${height}" alt="" />${backing.join("")}${spans.join("")}</body>
+<body><div class="sheet"><img src="${xml(imageHref)}" width="${width}" height="${height}" alt="" />${backing.join("")}${spans.join("")}</div></body>
 </html>`;
   return { xhtml, counts };
 }

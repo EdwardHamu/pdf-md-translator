@@ -26,13 +26,16 @@ node src/cli.mjs run
 node src/cli.mjs run --config my-config.json
 ```
 
-## 漫画 PDF：转录、翻译与嵌字
+## 漫画模式：默认直接生成双层 OCR PDF
 
 `document` 仍是默认模式。漫画模式需要支持图片输入的模型，支持 `agy`、`pi` 及兼容的视觉 API。可沿用已有 `config.json`，无需安装 OCR 软件。
 
 ```powershell
-# 仅转录原文；阅读顺序可选 auto、rtl（日漫右起）、ltr（左起）
-node src/cli.mjs run book.pdf --mode comic --reading-direction rtl
+# 保留原画，在原页上增加可搜索、可复制的不可见原文层
+node src/cli.mjs run book.pdf --mode comic
+
+# 已有完整工作包时直接离线导出；不会调用模型，也不会改写工作包
+node src/cli.mjs export-ocr-pdf work/book.comic/package --out book-v2.ocr.pdf
 
 # 输出含分镜图片、原文和译文的 Markdown，并额外导出嵌字 PDF
 node src/cli.mjs run book.pdf --mode comic --target 中文 --typeset
@@ -41,7 +44,7 @@ node src/cli.mjs run book.pdf --mode comic --target 中文 --typeset
 node src/cli.mjs export-comic work/book.comic/package --out book-v2.pdf
 ```
 
-默认输出在 `work/book.comic/` 下：`book.md`、`images/`、`package/items.json`（包含 `comic.panels[].regions[]`）及可选的 `book.comic.pdf`。用 `--comic-out 新名称.pdf` 指定新 PDF 路径，`--no-typeset` 关闭配置中的嵌字。不会覆盖已有嵌字 PDF。手动修改 `items.json` 中的译文后可直接用 `export-comic` 导出；该命令不重写 Markdown。
+漫画模式默认在工作目录生成 `book.ocr.pdf`，保留 `package/` 供续跑和校订。默认工作目录为 `work/book.comic/`，自定义 `workdir` 时直接用该目录。用 `--ocr-out 新名称.pdf` 指定新路径；不会覆盖已有 PDF。`--no-ocr-pdf` 可关闭自动导出。默认不生成 EPUB、分镜 Markdown 或转换结果压缩包；如需 Markdown，可另用 `export-md`。`--typeset` 是额外的译文擦字排版功能，不是不可见 OCR 层。
 
 - 漫画固定每次处理一页。长边优先级为 `--max-edge` > `comic.maxEdge` > 4096，独立于普通文档的 `maxEdge`。放大不能恢复原图缺失的细节。
 - 默认顺序：整页初识 → 4 个重叠分块一次独立查漏 → 跨分镜合批精读 → 整页复核 → 复核新增区域补读 → 像素边界校准。分块会额外调用一次模型，不保证每页都能减少请求。启用全部阶段且无缓存时，一页请求数为 `3 + ceil(初次精读框数 / 每批框数) + ceil(复核补读框数 / 每批框数)`。这是后端调用次数，不含 CLI 自身内部请求。
@@ -50,6 +53,27 @@ node src/cli.mjs export-comic work/book.comic/package --out book-v2.pdf
 - `stageCache` 默认开启。整页、分块、独立精读批次、复核和补读的有效结果暂存在 `package/.comic-cache/page-N/`。中断后用相同参数重跑，已完成阶段可复用；写入 `items.json` 后清理该页缓存。`--no-stage-cache` 关闭页内缓存，`--force` 忽略已有缓存和已完成页。仅改变并发数不要求重做 OCR。查看 `items.json` 的 `comic.stats` 获取实际请求、阶段命中、补检和校准数量。
 - 见 `config.example.json` 的 `comic` 对象。`detectHandwriting`、`detectOutsideBubbleText`、`detectSoundEffects` 控制专项检查提示；`regionRecognition`、`secondPassReview` 可分别关闭局部精读、整页复核。`markUncertainText` 只控制 Markdown 的 **[待核对]** 提示，不改变嵌字安全检查。
 - `box` 为相对于旋转后整页的 `[左, 上, 右, 下]`，左上为原点，宽高分别归一化到 1000。切换目标语言或识别参数可能重新识别。模型在所有阶段都漏掉的文字仍需人工检查。
+
+### JSON 容错与仅重试失败页
+
+更新后先执行 `npm install`，安装 `jsonrepair`。现有配置无须修改。漫画模式会在解析前把每次 CLI 标准输出或 API 返回的模型文本保存到 `package/logs/raw/page-N/*.txt`。报告 `logs/comic-report.json` 的 `rawResponses` 可定位本次响应。原始日志含书中文字和可能的 CLI 元数据，请注意磁盘空间和分享范围；旧版未留存的响应无法补回。
+
+1. 先尝试本地解析、转义字符串中的控制字符、用 `jsonrepair` 修复语法，检查修复前后的内容是否一致。不能确认的截断、重复键和实质性内容变更不能直接作为成功结果。
+2. 本地无法修复时，对符合条件的输出尝试一次仅文本的模型格式修复，再按配置重新发出原识别请求。模型修复及重试可能额外计费。修复结果仍须通过结构和各阶段校验。
+3. 精读批次持续出现 JSON 解析错误时按区域数量递归拆半，最小为单个区域，独立保存成功子批次。最终复核解析失败时可沿用已有非空、已校验的草稿，将该页所有区域标为待核对，并记录 `review-fallback`。这不是复核成功；可用指定页码重新识别。无有效草稿、鉴权或磁盘错误不走此回退。
+
+顶层 `jsonRecovery` 选项不改变识别签名。`retries` 是每个请求额外的识别重试次数（默认 1，0–3）；`modelRepair` 和 `reviewFallback` 默认均为 `true`。`--json-retries 0` 不关闭模型格式修复，若不希望额外格式修复调用，还需要 `--no-model-json-repair`。`--no-review-fallback` 要求严格完成复核。
+
+```powershell
+# 默认只处理工作包中已失败的 PENDING/FAILED 页，跳过从未处理的 NONE 和已完成页
+node src/cli.mjs retry work/book.comic/package
+# 指定物理页码或范围（包含已完成页时会重新识别这些页）
+node src/cli.mjs retry work/book.comic/package --pages 43,53,132-134 --json-retries 2
+# 全部完成后单独导出；也可重新执行原 run 命令以生成全部输出
+node src/cli.mjs export-ocr-pdf work/book.comic/package --out book.ocr.pdf
+```
+
+`retry` 仅更新工作包，不重建、打包或生成电子书。应沿用原识别参数（尤其是 `--target` 及坐标精度），不要加 `--force`、`--repack` 或 `--overwrite`。
 
 ### 跨后端续跑
 
@@ -70,28 +94,12 @@ node src/cli.mjs export-comic work/book.comic/package --out book-v2.pdf
 
 运行 `node --test` 执行本地测试。测试使用合成 PDF 和模拟模型响应，不测量真实手写体识别准确率。
 
-## 原图 + 透明原文层：EPUB 3 固定版式
+## 双层 PDF 的原文定位和兼容性
 
-更新项目后先执行 `npm install` 安装 XML 解析依赖。`--epub` 自动启用漫画模式。翻译由顶层 `targetLang` 控制：`null` 不翻译，`"中文"` 等目标语言启用翻译。`--target 中文` 和 `--no-target` 可临时覆盖配置。EPUB 不改变翻译开关；译文保存到 Markdown 和 `items.json`，电子书仍仅回嵌原文。
-
-```powershell
-# 日漫示例；其他语言可改 --language（如 en、zh-Hans），翻页方向可用 auto / rtl / ltr
-node src/cli.mjs run book.pdf --epub --language ja --reading-direction rtl --title "原版漫画" --author "作者"
-
-# 用同一份识别结果检查位置，不调用模型
-node src/cli.mjs export-epub work/book.comic/package --out book-debug.epub --text-mode debug --language ja
-
-# 校订 items.json 后重新导出；原文来源始终是 source，不是 translation
-node src/cli.mjs export-epub work/book.comic/package --out book-v2.epub --language ja
-```
-
-- `run` 默认生成 `work/book.comic/book.epub`，也可用 `--epub-out` 指定新文件，不覆盖已有 EPUB。`convert <package_dir> --epub` 只做识别。`export-epub` 只读取工作包，不重新识别。重新导出时可再次指定书名、作者、语言及翻页方向，或保存在 `config.json`。自动书名优先使用 PDF 元数据，否则使用文件名。
-- `--text-mode transparent`（默认）按页生成 XHTML，整页背景是 PDF 渲染图，原位放置透明的可选择文字。`debug` 显示彩色文字及框；`replace` 只在判断为安全的白底区域加白色遮罩和可见原文，其他位置保持透明层，不修改底图。三种模式均不嵌入译文。
-- `--coordinate-level word` 默认请求词级定位。缺少可靠的词框时改用行框，再退回区域框；可用 `line` 或 `region` 降低识别开销。旧包直接导出可复用区域框，想获取更细的坐标需要重新跑 `run --epub`。`counts.words/lines/regions` 是各精度实际输出的文本块数，`skipped` 是未做可见替换的区域数。
+- `ocrPdf.enabled` 默认开启，`ocrPdf.coordinateLevel` 默认 `word`，`ocrPdf.out` 可指定新文件。`run` 不再自动导出 EPUB，旧工作包可直接用于 `export-ocr-pdf`。独立 `export-epub` 仅供旧流程使用。
+- 使用 PDF 文本渲染模式 `3 Tr` 和 Unicode 映射，在原始 PDF 内容流之外添加不可见原文，不重绘原画。支持增量保存的 PDF 保留原始文件字节作为前缀。原页面已有完整同文时跳过，部分已有文字可能出现重复。原文件含签名时，修改后的副本不保证签名有效。
+- `targetLang` 决定是否生成译文，但不可见层始终读取 `source`。`--coordinate-level word` 在缺少可靠词框时退回行框或区域框。`counts.words/lines/regions` 是各精度实际写入的文本块数；无可辨原文的区域不添加占位文字。文字选择的位置和顺序受 OCR 坐标及阅读器影响。
 - `items.json` 中 `comic.panels[].regions[]` 可含 `lines[].words[]`。所有框均采用整页 0–1000 坐标，`angle` 为顺时针角度，`writingMode` 支持 `horizontal-tb`、`vertical-rl`、`vertical-lr`。人工校订 `source` 后，若细粒度文本不再匹配，会回退到较粗坐标，不会用旧词覆盖校订结果。
-- `config.example.json` 的 `epub` 对象可配置自动字号/行距、书写方向、封面及目录。首张页面图默认兼作封面，不额外插页；关闭 `generateToc` 仍保留规范要求的最小导航。自动翻页方向由各页判断投票决定，建议日漫显式用 `rtl`。
-- 默认 PNG 无损保存渲染结果；长篇可设 `epub.imageFormat` 为 `jpeg`、`imageQuality` 为 `95` 或降低 `--max-edge`。单页上限 3200 万像素，单本须小于 4 GiB（ZIP32）。
-- 内置检查涵盖 XML、资源引用、导航、书脊顺序、页面尺寸及 ZIP 结构，不等同于完整 EPUBCheck 认证。是否能搜索、选词和划词翻译取决于阅读器对固定版式、透明文字及 CSS 的支持；建议先用短篇和 `debug` 模式核对位置。
 
 ## `pi` CLI 指定模型
 

@@ -2,7 +2,12 @@
   "backend": "pi",
   "input": "",
   "workdir": "",
-  "mode": "document",
+  "mode": "comic",
+  "jsonRecovery": {
+    "retries": 1,
+    "modelRepair": true,
+    "reviewFallback": true
+  },
   "comic": {
     "readingDirection": "auto",
     "maxEdge": 4096,
@@ -20,6 +25,11 @@
     "secondPassReview": true,
     "markUncertainText": true,
     "typeset": false,
+    "out": ""
+  },
+  "ocrPdf": {
+    "enabled": true,
+    "coordinateLevel": "word",
     "out": ""
   },
   "epub": {

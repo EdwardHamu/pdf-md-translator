@@ -6,7 +6,7 @@ import { renderPdfPageFromDocument } from "./document.mjs";
 import { recognizeComicPage } from "./comic.mjs";
 import { atomicJson, pageCheckpoints } from "./comic-stages.mjs";
 import { comicResumePlan, executionOf } from "./comic-resume.mjs";
-import { normalizeComicOptions } from "./config.mjs";
+import { normalizeComicOptions, normalizeJsonRecovery } from "./config.mjs";
 import { callAgyCli, callPiCli, extractJsonFromText } from "./cli-backends.mjs";
 
 function buildSystemPrompt({ digest, targetLang = null }) {
@@ -38,7 +38,7 @@ ${languageRule}
 \`\`\``;
 }
 
-async function callVisionApi({ apiKey, baseUrl, model, systemPrompt, userContent }) {
+async function callVisionApi({ apiKey, baseUrl, model, systemPrompt, userContent, rawOutput }) {
   const endpoint = `${baseUrl.replace(/\/+$/, "")}/chat/completions`;
   const response = await fetch(endpoint, {
     method: "POST",
@@ -68,7 +68,7 @@ async function callVisionApi({ apiKey, baseUrl, model, systemPrompt, userContent
   if (typeof messageContent !== "string") {
     throw new Error("Vision API returned empty or non-text content.");
   }
-  return extractJsonFromText(messageContent);
+  return rawOutput ? messageContent : extractJsonFromText(messageContent);
 }
 
 function isSystemicComicError(error) {
@@ -84,19 +84,31 @@ function isSystemicComicError(error) {
 
 function comicReportPage(page, status, comic = {}, error = null) {
   const { panels = [], stats = {}, recovery } = comic;
-  const { events = [], responses = [] } = recovery ?? {};
+  const { events = [], responses = [], rawResponses = [] } = recovery ?? {};
   const regions = panels.flatMap(panel => panel.regions);
   const uncertainIds = regions.filter(row => row.uncertain).map(row => row.id);
   const manualReviewIds = regions.filter(row => row.uncertain || row.needsReview || row.needsManualReview).map(row => row.id);
-  return { page, status, execution: executionOf(comic), error, events, responses, uncertainIds, manualReviewIds, stats };
+  return { page, status, execution: executionOf(comic), error, events, responses, rawResponses, uncertainIds, manualReviewIds, stats };
 }
 
-function createComicReport(logsDir, items, pendingItems) {
+async function createComicReport(logsDir, items, pendingItems, retry) {
   const comicReportPath = path.join(logsDir, "comic-report.json");
-  // Rebuild from the committed items, not a possibly stale report from another signature.
+  // Keep unselected failures and their diagnostics intact during a scoped retry.
+  const priorFailures = new Map();
+  if (retry) {
+    try {
+      const previous = JSON.parse(await readFile(comicReportPath, "utf8"));
+      for (const entry of previous.pages) if (entry.status === "FAILED") priorFailures.set(entry.page, entry);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+  }
   const pending = new Set(pendingItems);
-  const entries = new Map(items.map(item => [item.page, pending.has(item)
-    ? comicReportPage(item.page, "PENDING") : comicReportPage(item.page, "PROCESSED", item.comic)]));
+  const entries = new Map(items.map(item => {
+    if (item.status === "PENDING" && priorFailures.has(item.page)) return [item.page, priorFailures.get(item.page)];
+    const completed = !pending.has(item) && item.status === "PROCESSED" && item.comic;
+    return [item.page, completed ? comicReportPage(item.page, "PROCESSED", item.comic) : comicReportPage(item.page, "PENDING")];
+  }));
   const result = { comicReportPath };
   async function save(entry) {
     if (entry) entries.set(entry.page, entry);
@@ -139,6 +151,8 @@ export async function convertGenericPackageToMarkdown(
     targetLang = null,
     mode = "document",
     comic = {},
+    retryPages = null,
+    jsonRecovery = {},
     coordinateLevel = "region",
     batchSize = Number(process.env.BATCH_SIZE || 5),
     maxEdge = mode === "comic" ? (comic.maxEdge ?? 4096) : Number(process.env.RENDER_MAX_EDGE || 1920),
@@ -150,6 +164,8 @@ export async function convertGenericPackageToMarkdown(
   if (!["document", "comic"].includes(mode)) throw new Error(`Unknown mode: ${mode}`);
   if (!["region", "line", "word"].includes(coordinateLevel)) throw new Error("Invalid coordinateLevel");
   const settings = mode === "comic" ? normalizeComicOptions(comic) : null;
+  const policy = normalizeJsonRecovery(jsonRecovery);
+  if (retryPages !== null && (!settings || force)) throw new Error("retry requires comic mode without --force");
   if (settings) batchSize = 1;
   if (![batchSize, maxEdge].every(n => Number.isSafeInteger(n) && n > 0)) throw new Error("Invalid batchSize or maxEdge");
   const normalizedBackend = String(backend).toLowerCase();
@@ -183,9 +199,21 @@ export async function convertGenericPackageToMarkdown(
   const plan = settings && comicResumePlan(items, {
     digest: metadata.digest, settings, maxEdge, targetLang, coordinateLevel, execution, baseUrl, force,
   });
-  const pendingItems = plan?.pendingItems ?? items.filter(item => force || item.status !== "PROCESSED" || item.comic);
-  const report = settings ? createComicReport(logsDir, items, pendingItems) : null;
-  const reusedCount = items.length - pendingItems.length;
+  let pendingItems = plan?.pendingItems ?? items.filter(item => force || item.status !== "PROCESSED" || item.comic);
+  const retry = retryPages !== null;
+  if (retryPages === "failed") {
+    pendingItems = items.filter(item => item.status === "PENDING" || item.status === "FAILED");
+  } else if (retry) {
+    if (!Array.isArray(retryPages) || !retryPages.length || retryPages.some(n => !Number.isSafeInteger(n) || n < 1 || n > items.length)) {
+      throw new Error(`Invalid --pages: expected physical pages 1..${items.length}`);
+    }
+    const selected = new Set(retryPages);
+    pendingItems = items.filter(item => selected.has(item.page));
+  }
+  const report = settings ? await createComicReport(logsDir, items, pendingItems, retry) : null;
+  const selectedItems = new Set(pendingItems);
+  const reused = items.filter(item => !selectedItems.has(item) && item.status === "PROCESSED" && item.comic);
+  const reusedCount = reused.length;
   let convertedCount = 0;
   const failures = [];
   function progress(event, page, details = {}) {
@@ -195,8 +223,7 @@ export async function convertGenericPackageToMarkdown(
   }
   if (settings && onProgress) {
     const byBackend = new Map();
-    for (const item of items) {
-      if (force || !plan.reusable(item)) continue;
+    for (const item of reused) {
       const name = executionOf(item.comic)?.backend || "未知";
       byBackend.set(name, (byBackend.get(name) ?? 0) + 1);
     }
@@ -219,7 +246,8 @@ export async function convertGenericPackageToMarkdown(
   }
 
   async function ask({ systemPrompt, batchPromptText, imagePaths, outputSchema, tag, pngBuffers, batch }) {
-    const common = { packageDir: resolvedDir, systemPrompt, batchPromptText, imagePaths };
+    const rawOutput = Boolean(settings);
+    const common = { packageDir: resolvedDir, systemPrompt, batchPromptText, imagePaths, rawOutput };
     if (normalizedBackend === "agy") {
       return callAgyCli({ ...common, outputSchema, model: execution.model,
         effort, logFile: path.join(logsDir, `${tag}.agy.log`), agyBin: agyBin || process.env.AGY_BIN || "agy" });
@@ -237,7 +265,7 @@ export async function convertGenericPackageToMarkdown(
         type: "image_url", image_url: { url: `data:image/png;base64,${png.toString("base64")}`, detail: "high" },
       });
     }
-    return callVisionApi({ apiKey, baseUrl, model: execution.model, systemPrompt, userContent });
+    return callVisionApi({ apiKey, baseUrl, model: execution.model, systemPrompt, userContent, rawOutput });
   }
 
   let previousContext = "";
@@ -255,7 +283,7 @@ export async function convertGenericPackageToMarkdown(
         try {
           result = await recognizeComicPage({
             pdf, item, digest: metadata.digest, maxEdge, targetLang, settings, coordinateLevel, directory: renderOutputDir, cropDir, ask, checkpoints,
-            packageDir: resolvedDir,
+            packageDir: resolvedDir, backend: normalizedBackend, policy,
             previousContext: plan.reusable(prior) ? prior.dst.slice(-600) : "",
           });
         } catch (err) {
@@ -293,7 +321,7 @@ export async function convertGenericPackageToMarkdown(
     if (failures.length) {
       const pages = failures.map(f => f.page).join(", ");
       throw new AggregateError(failures.map(f => f.error),
-        `漫画第 ${pages} 页转换失败：${failures[0].detail}；报告：${report.result.comicReportPath}`,
+        `漫画第 ${pages} 页转换失败：${failures.map(f => `第 ${f.page} 页 ${f.detail}`).join("；")}；报告：${report.result.comicReportPath}`,
         { cause: failures[0].error });
     }
     return { backend: normalizedBackend, convertedCount, totalPages: items.length, itemsPath, renderOutputDir, ...report.result };

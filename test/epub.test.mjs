@@ -78,7 +78,7 @@ test("invalid inputs do not leave an incomplete EPUB", async t => {
   await assert.rejects(exportComicEpub(cwd, output), /incomplete/);
 });
 
-test("CLI --epub honors configured translation but exports source only, then reuses OCR offline", async t => {
+test("comic run writes source-only OCR PDF, not EPUB, while legacy standalone export remains offline", async t => {
   const { cwd, run } = await fixture(t, 1);
   const calls = [];
   const server = createServer(async (req, res) => {
@@ -94,12 +94,18 @@ test("CLI --epub honors configured translation but exports source only, then reu
   const config = { backend: "api", targetLang: "中文", api: { apiKey: "test", baseUrl: `http://127.0.0.1:${server.address().port}/v1` },
     comic: { maxEdge: 300, regionRecognition: false, secondPassReview: false, tileScan: false, pixelCalibration: false } };
   await writeFile(path.join(cwd, "config.json"), JSON.stringify(config));
-  await run("run", "source.pdf", "--epub", "--language", "en");
+  const result = await run("run", "source.pdf", "--mode", "comic");
   assert.equal(calls.length, 1);
   assert.match(calls[0].messages[0].content, /中文译文/);
   const work = path.join(cwd, "work/source.comic");
-  const published = await unzip(path.join(work, "source.epub"));
-  assert.doesNotMatch((await published.xml("pages/p00001.xhtml")).toString(), /NOT THE SOURCE/);
+  await assert.rejects(readFile(path.join(work, "source.epub")), /ENOENT/);
+  assert.equal(result.ocrPdfOutput, path.join(work, "source.ocr.pdf"));
+  assert.equal(result.markdownOutput, null);
+  const pdf = new PDFDocument(await readFile(result.ocrPdfOutput));
+  const page = pdf.loadPage(0);
+  const text = page.toStructuredText("");
+  assert.equal(text.asText().replace(/\s/g, ""), "A&B");
+  text.destroy(); page.destroy(); pdf.destroy();
   const [{ comic }] = JSON.parse(await readFile(path.join(work, "package/items.json"), "utf8"));
   assert.equal(comic.targetLang, "中文");
   assert.equal(comic.panels[0].regions[0].translation, region.translation);
