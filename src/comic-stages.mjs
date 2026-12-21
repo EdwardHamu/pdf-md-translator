@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { containsBlocked } from "./blocked-output.mjs";
 
 const hash = data => createHash("sha256").update(JSON.stringify(data)).digest("hex");
 
@@ -29,7 +30,7 @@ export function pageCheckpoints({ directory, page, identity, legacyIdentities = 
       try {
         const record = JSON.parse(await readFile(file, "utf8"));
         const legacyIndex = record?.key === key ? -1 : oldVersions.findIndex(old => record?.key === hash([old, stage, input]));
-        if ((record?.key === key || legacyIndex >= 0) && record.data && record.checksum === hash(record.data)) {
+        if ((record?.key === key || legacyIndex >= 0) && record.data && record.checksum === hash(record.data) && !containsBlocked(record.data)) {
           if (legacyIndex >= 0) {
             const { backend, model = null } = JSON.parse(legacyIdentities[legacyIndex][1]);
             sources[stage] = { backend, model };
@@ -43,7 +44,8 @@ export function pageCheckpoints({ directory, page, identity, legacyIdentities = 
     }
     const data = await perform();
     await mkdir(root, { recursive: true });
-    await atomicJson(file, { key, data, checksum: hash(data), execution });
+    const source = typeof execution === "function" ? execution(stage) : execution;
+    await atomicJson(file, { key, data, checksum: hash(data), execution: source });
     return data;
   }
   return { run, stats, sources, clear: () => rm(root, { recursive: true, force: true }) };

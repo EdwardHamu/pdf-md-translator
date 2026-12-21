@@ -2,12 +2,13 @@
 import "dotenv/config";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { lstat, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { inspectPdf, prepareAndPack, renderPages, unpackGeneric, packGeneric } from "./pdf.mjs";
 import { convertGenericPackageToMarkdown, exportMarkdownFromPackage } from "./agent-translator.mjs";
 import { loadConfigFile, resolveRuntimeOptions } from "./config.mjs";
+import { blockedItem } from "./blocked-output.mjs";
 import { exportComicPdf } from "./comic-typeset.mjs";
 import { exportComicEpub } from "./epub.mjs";
 import { exportOcrPdf } from "./ocr-pdf.mjs";
@@ -45,6 +46,31 @@ function parseArgs(argv) {
 }
 
 function printProgress(p) {
+  if (p.event === "page-image") {
+    const label = { illustration: "插图", mixed: "图文混排", uncertain: "类型不确定" }[p.type];
+    console.error(`[页面判断] 第 ${p.page} 页 | ${label}，保留整页图片${p.needsReview ? "，待人工核对" : ""}`);
+    return;
+  }
+  if (p.event === "empty-ocr") {
+    console.error(`[空结果复查] 第 ${p.page} 页 | ${p.detail}`);
+    return;
+  }
+  if (p.event === "blocked-scan") {
+    console.error(`[复查] 命中 ${p.pages.length} 页：${p.pages.join(", ") || "无"}`);
+    return;
+  }
+  if (p.event === "blocked-page") {
+    console.error(`[失败] 第 ${p.page} 页 | blocked by content safety filters | 已标记未完成，继续下一页`);
+    return;
+  }
+  if (p.event === "backend-fallback") {
+    console.error(`[后端切换] ${p.tag} 遇到 content_filter，${p.from} → ${p.backend}，重试本次请求；${p.cooldownMinutes} 分钟后切回。`);
+    return;
+  }
+  if (p.event === "backend-restore") {
+    console.error(`[后端恢复] ${p.from} → ${p.backend}`);
+    return;
+  }
   if (!p.event) {
     console.error(`[${p.backend} Batch ${p.batchStart}-${p.batchEnd}] 已转换 ${p.convertedCount}/${p.totalPending} 页`);
     return;
@@ -96,6 +122,15 @@ function printHelp() {
   node src/cli.mjs convert <package_dir> [--mode document|comic] [--config <config.json>] [--backend api|agy|pi] [--model <model>] [--batch-size 5] [--max-edge <像素>] [--force] [--target <目标语言>]
       调用多模态 Agent（支持 OpenAI API、本地 agy CLI、本地 pi CLI），结合原页渲染图将每页转换为 Markdown（默认不翻译）。
 
+  node src/cli.mjs check-empty [<package_dir>]
+      只读检查普通文档中已完成但结果为空的页面，区分疑似漏识别页与空白页。
+  node src/cli.mjs retry-empty [<package_dir>]
+      仅调用本地 Umi-OCR 补识别疑似漏识别的空结果，不调用模型。
+  node src/cli.mjs check-blocked [<package_dir>]
+      只读复查被内容安全提示污染的页面；有多本书时请指定工作包目录。
+  node src/cli.mjs retry-blocked [<package_dir>] [--mode document|comic] [--backend api|agy|pi]
+      仅将命中页判为未完成，逐页重新识别一次，不重建工作包。
+
   node src/cli.mjs retry <package_dir> [--pages 43,53,132-134] [--backend api|agy|pi] [--config <config.json>]
       仅重试漫画失败页；--pages 显式指定页码时可包含已完成页。请沿用原转换配置（如 --coordinate-level、--target）。
       不支持 --force、--overwrite 或 --repack。仅更新工作包，全书完成后请用 export-ocr-pdf 或 run 生成双层 PDF。
@@ -113,6 +148,7 @@ function printHelp() {
       仅为兼容旧版保留的独立 EPUB 导出，不调用模型。
 
   node src/cli.mjs run [<input.pdf>] [--mode document|comic] [--no-ocr-pdf] [--ocr-out <output.pdf>] [--config <config.json>] [--backend api|agy|pi] [--workdir <dir>] [--batch-size 5] [--overwrite] [--force] [--target <目标语言>] [--typeset] [--comic-out <output.pdf>]
+      --workdir 是工作根目录（默认 work），每本 PDF 按文件名建立子目录，漫画目录追加 .comic。
       漫画模式默认直接生成 work/book.comic/book.ocr.pdf，不导出 EPUB、Markdown 或回封结果包。
       --ocr-out 指定新的双层 PDF 路径（不覆盖已有文件）；--no-ocr-pdf 关闭自动导出。
       文档模式执行 pack -> unpack -> convert -> export-md -> repack。
@@ -209,6 +245,40 @@ async function assertNewOutput(output, format, hint) {
   throw new Error(`${format} already exists: ${output}. ${hint}`);
 }
 
+function bookDirectory(opts, input) {
+  const name = path.parse(input).name;
+  if (!name || /^\.+$/.test(name)) throw new Error("Invalid PDF filename");
+  return path.resolve(opts.workdir || "work", opts.mode === "comic" ? name + ".comic" : name);
+}
+
+async function exists(file) {
+  try { await lstat(file); return true; }
+  catch (err) { if (err.code === "ENOENT") return false; throw err; }
+}
+
+async function defaultPackage(opts) {
+  const root = path.resolve(opts.workdir || "work");
+  const legacy = path.join(root, "package");
+  if (opts.input) {
+    const named = path.join(bookDirectory(opts, opts.input), "package");
+    if (await exists(named)) return named;
+    if (opts.workdir && await exists(path.join(legacy, "pdf.json")) &&
+        (await detectResumePackage(opts.input, legacy)).canResume) return legacy;
+    return named;
+  }
+  const candidates = [];
+  if (await exists(path.join(legacy, "items.json"))) candidates.push(legacy);
+  for (const entry of await readdir(root, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const dir = path.join(root, entry.name, "package");
+    if (await exists(path.join(dir, "items.json"))) candidates.push(dir);
+  }
+  if (candidates.length !== 1) {
+    throw new Error(`工作目录中找到 ${candidates.length} 个工作包，请明确指定 <书名>/package：\n${candidates.join("\n")}`);
+  }
+  return candidates[0];
+}
+
 async function detectResumePackage(inputPdfPath, unpackedDir) {
   try {
     const [pdfMetaRaw, itemsRaw, sourcePdfBytes] = await Promise.all([
@@ -259,6 +329,9 @@ function conversionOptions(opts) {
     comic: opts.comic,
     jsonRecovery: opts.jsonRecovery,
     backend: opts.backend,
+    fallback: opts.fallback,
+    umiOcr: opts.umiOcr,
+    pageDetection: opts.pageDetection,
     apiKey: opts.apiKey,
     baseUrl: opts.baseUrl,
     model: opts.model,
@@ -286,7 +359,7 @@ async function main() {
     typeof flags.config === "string" ? flags.config : null,
     PROJECT_ROOT,
   );
-  if (command === "retry") {
+  if (command === "retry" || command === "retry-blocked") {
     // A misspelled selector must not silently retry every failed page.
     const allowed = new Set([
       "pages", "mode", "config", "backend", "model", "api-key", "base-url", "provider", "thinking", "effort", "pi-bin", "agy-bin",
@@ -294,12 +367,15 @@ async function main() {
       "refine-strategy", "tile-scan", "refine-review-additions", "pixel-calibration", "stage-cache",
       "json-retries", "model-json-repair", "review-fallback",
     ]);
+    if (command === "retry-blocked") allowed.add("workdir");
     for (const key of Object.keys(flags)) {
       if (!allowed.has(key)) throw new Error(`retry cannot be used with --${key}`);
     }
-    if (flags.mode !== undefined && String(flags.mode).toLowerCase() !== "comic") throw new Error("retry requires --mode comic");
-    if (args.length > 1) throw new Error("Expected retry <package_dir> [--pages 43,53,132-134]");
-    flags.mode = "comic";
+    if (args.length > 1) throw new Error(`Expected ${command} <package_dir>`);
+    if (command === "retry") {
+      if (flags.mode !== undefined && String(flags.mode).toLowerCase() !== "comic") throw new Error("retry requires --mode comic");
+      flags.mode = "comic";
+    } else if (flags.pages !== undefined) throw new Error("retry-blocked does not accept --pages");
   }
   if (command === "export-comic" || command === "export-ocr-pdf") flags.mode = "comic";
   if (command !== "export-epub" && (flags.epub || flags["epub-out"] !== undefined)) {
@@ -310,6 +386,42 @@ async function main() {
     flags.epub = true;
   }
   const opts = resolveRuntimeOptions(flags, fileConfig);
+
+  if (command === "check-empty" || command === "retry-empty") {
+    const packageDir = args[0] || await defaultPackage(opts);
+    if (!packageDir || args.length > 1 || Object.keys(flags).some(k => !["config", "workdir", "mode", "max-edge"].includes(k))) {
+      throw new Error(`Expected ${command} [<package_dir>] [--config <file>] [--mode document]`);
+    }
+    if (opts.mode !== "document") throw new Error(`${command} requires --mode document`);
+    const result = await convertGenericPackageToMarkdown(packageDir, {
+      ...conversionOptions(opts), force: false, retryPages: command === "check-empty" ? "check-empty" : "empty",
+    });
+    console.log(JSON.stringify({ packageDir, totalPages: result.totalPages, ...result.emptyOcr }, null, 2));
+    return;
+  }
+
+  if (command === "check-blocked" || command === "retry-blocked") {
+    const packageDir = args[0] || await defaultPackage(opts);
+    if (!packageDir || args.length > 1) throw new Error(`Expected ${command} <package_dir>`);
+    const items = JSON.parse(await readFile(path.join(packageDir, "items.json"), "utf8"));
+    const hits = items.filter(blockedItem);
+    const summary = { packageDir, totalPages: items.length, blockedPages: hits.map(item => item.page) };
+    if (command === "check-blocked" || !hits.length) {
+      console.log(JSON.stringify(summary, null, 2));
+      return;
+    }
+    if (flags.mode === undefined && hits.some(i => i.comic) && opts.mode !== "comic") {
+      throw new Error("检测到漫画识别数据，请确认 --mode comic 后重试");
+    }
+    const result = await convertGenericPackageToMarkdown(packageDir, {
+      ...conversionOptions(opts), force: false, retryPages: "blocked",
+    });
+    const current = JSON.parse(await readFile(path.join(packageDir, "items.json"), "utf8"));
+    const blockedPages = current.filter(blockedItem).map(item => item.page);
+    console.log(JSON.stringify({ ...summary, ...result, retriedPages: summary.blockedPages, blockedPages }, null, 2));
+    console.error("已更新工作包，已有导出文件未改动。请使用 export-md 或 export-ocr-pdf 重新导出。");
+    return;
+  }
 
   if (command === "pi-models") {
     await listPiModels(opts.piBin, args[0] || "");
@@ -449,7 +561,12 @@ async function main() {
       includePageMarkers: opts.includePageMarkers,
       extractImages: opts.extractImages,
       imageMaxEdge: opts.maxEdge,
+      pageDetection: opts.pageDetection,
     });
+    if (result.reviewPages.length) console.error(`[待核对] 第 ${result.reviewPages.join(", ")} 页已保留原页`);
+    if (result.skippedBlockedPages.length) {
+      console.error(`[警告] 导出的 Markdown 缺少被拦截的第 ${result.skippedBlockedPages.join(", ")} 页。请执行 retry-blocked 后重新导出。`);
+    }
     console.log(JSON.stringify(result, null, 2));
     return;
   }
@@ -467,8 +584,8 @@ async function main() {
       throw new Error("--typeset requires --mode comic and --target <language> (e.g. --target 中文)");
     }
     const baseName = path.basename(input, path.extname(input));
-    const projectName = isComic ? `${baseName}.comic` : baseName;
-    const workDir = path.resolve(opts.workdir || path.join("work", projectName));
+    const workDir = bookDirectory(opts, input);
+    console.error(`[书籍目录] ${workDir}`);
     const genericPath = path.join(workDir, `${baseName}.pdf.generic`);
     const unpackedDir = path.join(workDir, "package");
     const convertedGenericPath = path.join(workDir, `${baseName}.markdown.pdf.generic`);
@@ -498,7 +615,31 @@ async function main() {
       await assertNewOutput(ocrPdfPath, "OCR PDF", "Choose a new --ocr-out or use --no-ocr-pdf.");
     }
 
-    const resumeCheck = await detectResumePackage(input, unpackedDir);
+    // Do not let a same-named book silently replace a different work package.
+    const initialized = await exists(unpackedDir);
+    let resumeCheck = initialized ? await detectResumePackage(input, unpackedDir) : { canResume: false };
+    if (initialized && !resumeCheck.canResume && !flags.repack) {
+      throw new Error(`书籍目录已有不同或不完整的工作包：${unpackedDir}。请更换文件名或工作根目录；确认重建才可使用 --repack。`);
+    }
+    if (!initialized && opts.workdir && !flags.repack) {
+      const legacy = path.resolve(opts.workdir, "package");
+      if (await exists(path.join(legacy, "pdf.json"))) {
+        if (!path.relative(legacy, workDir)) throw new Error("书名与旧版 package 目录冲突，请重命名 PDF");
+        const prior = await detectResumePackage(input, legacy);
+        if (prior.canResume) {
+          await mkdir(workDir, { recursive: true });
+          const temp = await mkdtemp(path.join(workDir, ".import-"));
+          try {
+            await cp(legacy, temp, { recursive: true, force: false, errorOnExist: true });
+            await rename(temp, unpackedDir);
+          } finally {
+            await rm(temp, { recursive: true, force: true });
+          }
+          console.error(`[兼容] 已复制匹配的旧工作包，原目录不变：${legacy}`);
+          resumeCheck = prior;
+        }
+      }
+    }
     let pagesCount;
     let digest;
     let mode;
@@ -518,14 +659,14 @@ async function main() {
       if (!path.isAbsolute(relativeInput) && !relativeInput.startsWith(`..${path.sep}`)) {
         throw new Error(`Input PDF must be outside the unpack directory: ${unpackedDir}`);
       }
-      const overwritePack = opts.overwrite || resumeCheck.reason === "digest_mismatch";
+      const overwritePack = opts.overwrite || Boolean(flags.repack);
       console.error(`[1/5] 检测到新文件，提取 PDF 并封装 .generic 包: ${genericPath}`);
       const packed = await prepareAndPack(input, genericPath, { overwrite: overwritePack });
       pagesCount = packed.pages;
       digest = packed.digest;
 
       console.error(`[2/5] 解包工作目录: ${unpackedDir}`);
-      await unpackGeneric(genericPath, unpackedDir, { overwrite: true });
+      await unpackGeneric(genericPath, unpackedDir, { overwrite: Boolean(flags.repack) });
     }
 
     console.error(
@@ -547,6 +688,7 @@ async function main() {
         includePageMarkers: opts.includePageMarkers,
         extractImages: opts.extractImages,
         imageMaxEdge: opts.maxEdge,
+        pageDetection: opts.pageDetection,
       });
     }
 
@@ -569,6 +711,9 @@ async function main() {
         {
           mode,
           conversionMode: opts.mode,
+          workDir,
+          packageDir: unpackedDir,
+          emptyOcr: conversion.emptyOcr,
           comicSummary: conversion.comicSummary,
           comicReportPath: conversion.comicReportPath,
           comicPdfOutput: comicPdfPath,
@@ -580,8 +725,10 @@ async function main() {
           digest,
           pages: pagesCount,
           exportedPages: exported?.exportedPages,
+          fullPageImages: exported?.fullPageImages,
+          reviewPages: exported?.reviewPages,
           extractedImages: exported?.extractedImages,
-          genericPackage: genericPath,
+          genericPackage: await exists(genericPath) ? genericPath : null,
           markdownGenericPackage: isComic ? null : convertedGenericPath,
           markdownOutput: exported?.outputPath ?? null,
         },

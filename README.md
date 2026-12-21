@@ -26,6 +26,82 @@ node src/cli.mjs run
 node src/cli.mjs run --config my-config.json
 ```
 
+## 每本书独立存放
+
+`run` 将 `workdir` 或 `--workdir` 作为工作根目录（默认 `work`），使用 PDF 文件名去掉最后一个扩展名建立子目录。例如 `run "书名.pdf" --workdir D:/pdfWork` 的普通文档结果保存在 `D:/pdfWork/书名/`，漫画模式保存在 `D:/pdfWork/书名.comic/`。工作包、默认导出文件和插图按书隔离，显式指定的输出文件路径仍优先。
+
+重复运行同一 PDF 会复用书籍子目录。旧版根目录下的 `package/` 若与当前原稿摘要一致，首次运行会复制到新目录继续处理，保留旧包。同名但原稿不同的工作包不会自动覆盖。复查与重试命令优先使用显式指定的工作包路径；未指定时按配置中的 `input` 定位，否则只有一个工作包才自动选择。多本书时请明确指定，例如 `node src/cli.mjs check-empty "D:/pdfWork/书名/package"`。
+
+## 普通文档：空结果检测与 Umi-OCR 补识别
+
+在 Windows 的 `config.json` 顶层配置 Umi-OCR 安装根目录，示例配置默认关闭：
+
+```json
+{
+  "umiOcr": {
+    "enabled": true,
+    "directory": "D:/Software/umi_orc/Umi-OCR_Paddle_v2.1.5",
+    "language": "en",
+    "minConfidence": 0.8,
+    "timeoutSeconds": 90
+  }
+}
+```
+
+`run` / `convert` 遇到返回空字符串、空白字符、null、空响应或正常批次漏页时，先检查内嵌文字及渲染图的像素。疑似有内容才通过管道调用安装包内的 `UmiOCR-data/plugins/win7_x64_PaddleOCR-json/PaddleOCR-json.exe`，无需打开 GUI 或开启 HTTP 服务。日常续跑还会复查历史空结果。非空识别结果、明确跳过的页面和漫画模式不使用此规则。拦截提示仍走原来的失败流程。
+
+语言对应本地模型文件：`en` 英文、`chinese` 中英、`chinese_cht` 繁中、`japan` 日文、`korean` 韩文、`cyrillic` 西里尔字母。使用文档的 `maxEdge` 渲染图，OCR 长边上限 2560。平均置信度按文字长度加权，不代表实际正确率。成功时写入 `ocrSource`、`ocrConfidence`、`umiOcr` 和 `logs/umi-page-N.json`。本地 OCR 只还原原文和基本分段，不保证复杂版式；启用翻译时不会把原文冒充译文。超时、启动失败和协议错误仍记为 `PENDING` 和 `emptyOcrError`，其他页面继续处理。
+
+```powershell
+# 按书名定位或指定工作包目录。两者均不调用大模型。
+node src/cli.mjs check-empty
+node src/cli.mjs retry-empty "C:\Users\11038\Downloads\pdfWork\书名\package"
+```
+
+`check-empty` 只读检查，`blankPages` 为疑似空白页，`suspectPages` 为有内容的空结果。独立 `retry-empty` 只更新工作包；要更新 Markdown 请重新运行 `export-md`。
+
+### 图片页与少量文字
+
+在普通文档模式启用顶层 `pageDetection`（见示例配置）。空结果复查结合像素覆盖率、颜色、横向文字行分布、原 PDF 文字与图片对象、OCR 文字框面积和置信度作启发式判断。未配置时沿用旧流程，不会对漫画模式生效。
+
+- 空白页保持空白。正常识别到成片正文的扫描页使用文字，不因为 PDF 内有整页位图就重复插图。
+- 无文字且符合插图特征时，`preserveFullPageImages` 保留原页。稀疏文字页由 `preserveImageWithSparseText` 控制保留整页，`includeImageOcrText` 控制是否附加 OCR 文字。模型只返回短图注、且页面有明显图像特征时也保留原图，不重复添加已有图片占位符。
+- 正常返回但置信度低、无法判定或未配置 OCR 时，`fallbackToFullPageImage` 保留整页；`markUncertainPages` 在 Markdown 中加入待核对注释，页码列入 `reviewPages`。低置信度文字不会混入正文。识别引擎故障不视为无文字。
+- 工作包保存 `pdf-image:` 占位符和 `item.pageDetection`。重新执行 `export-md` 或 `run` 时从源 PDF 渲染 `images/page-N-full.png`，长边使用 `pageDetection.imageMaxEdge`（默认 3000，最大 5600），不影响普通局部插图。`--no-extract-images` 只保留占位符。独立 `retry-empty` 不改写已导出的 Markdown。
+
+## 遇到 content_filter 自动切换后端
+
+在 `config.json` 顶层配置（示例配置已开启，未配置的旧文件不自动转发）：
+
+```json
+{
+  "contentFilterFallback": {
+    "enabled": true,
+    "cooldownMinutes": 15,
+    "backends": { "pi": "agy", "agy": "pi", "api": "pi" }
+  }
+}
+```
+
+`run`、`convert` 和 `retry` 共用此设置。主后端返回 `content_filter` 错误或 API 对应的 `finish_reason` 时，将同一请求（含提示、图片或文字）发往指定备用后端重试一次。请确认备用服务可接收这些数据、已经登录或配好密钥，且支持图片输入。主后端的 `--model` 不会传给备用后端。
+
+同一次运行的后续请求共享 15 分钟冷却期（可设 1–1440 分钟），到期后新请求切回主后端，不中断在途请求。再次触发会开始新一轮冷却。备用后端失败不会循环切换；普通错误沿用原处理逻辑。重启后从主后端开始。设 `enabled: false` 或删除对应的映射即可关闭。
+
+## 复查并重识别被拦截的页面
+
+当识别结果含 `blocked by content safety filters` 或 `Content safety filter notice:`（忽略大小写、空白差异和 Markdown 加粗标记）时，跳过该页，记录 `blockedError`，将状态设为 `PENDING`，继续处理其他页。文档批次中有页码的正常结果仍会保存；整批仅返回拦截提示且无法定位时，整批标为未完成。结束时如仍有失败会报错，避免发布缺页的成品。该提示与上面的后端错误码不同，不在本轮反复重试。
+
+`retry-blocked` 成功时，`retriedPages` 是本次重试的物理页码，`blockedPages` 是重试后仍命中的页码。
+
+```powershell
+# 只读检查，不调用模型
+node src/cli.mjs check-blocked
+# 把误记为已完成的命中页改为未完成，只重识别这些页
+node src/cli.mjs retry-blocked
+```
+
+指定书籍路径示例：`node src/cli.mjs retry-blocked work/book.comic/package --mode comic`。请沿用原来的模式和目标语言。扫描对象是当前 `items.json` 中的识别结果和失败标记，不包括输入原文及旧日志。正常 `run` / `convert` 续跑也会自动复查旧结果。重试成功后清除标记，失败则保留待处理状态。独立重试仅更新工作包，文档可再用 `export-md`、漫画可用 `export-ocr-pdf` 导出。
+
 ## 漫画模式：默认直接生成双层 OCR PDF
 
 `document` 仍是默认模式。漫画模式需要支持图片输入的模型，支持 `agy`、`pi` 及兼容的视觉 API。可沿用已有 `config.json`，无需安装 OCR 软件。
@@ -44,7 +120,7 @@ node src/cli.mjs run book.pdf --mode comic --target 中文 --typeset
 node src/cli.mjs export-comic work/book.comic/package --out book-v2.pdf
 ```
 
-漫画模式默认在工作目录生成 `book.ocr.pdf`，保留 `package/` 供续跑和校订。默认工作目录为 `work/book.comic/`，自定义 `workdir` 时直接用该目录。用 `--ocr-out 新名称.pdf` 指定新路径；不会覆盖已有 PDF。`--no-ocr-pdf` 可关闭自动导出。默认不生成 EPUB、分镜 Markdown 或转换结果压缩包；如需 Markdown，可另用 `export-md`。`--typeset` 是额外的译文擦字排版功能，不是不可见 OCR 层。
+漫画模式默认在 `<workdir>/book.comic/` 生成 `book.ocr.pdf`，保留 `package/` 供续跑和校订。用 `--ocr-out 新名称.pdf` 指定新路径；不会覆盖已有 PDF。`--no-ocr-pdf` 可关闭自动导出。默认不生成 EPUB、分镜 Markdown 或转换结果压缩包；如需 Markdown，可另用 `export-md`。`--typeset` 是额外的译文擦字排版功能，不是不可见 OCR 层。
 
 - 漫画固定每次处理一页。长边优先级为 `--max-edge` > `comic.maxEdge` > 4096，独立于普通文档的 `maxEdge`。放大不能恢复原图缺失的细节。
 - 默认顺序：整页初识 → 4 个重叠分块一次独立查漏 → 跨分镜合批精读 → 整页复核 → 复核新增区域补读 → 像素边界校准。分块会额外调用一次模型，不保证每页都能减少请求。启用全部阶段且无缓存时，一页请求数为 `3 + ceil(初次精读框数 / 每批框数) + ceil(复核补读框数 / 每批框数)`。这是后端调用次数，不含 CLI 自身内部请求。

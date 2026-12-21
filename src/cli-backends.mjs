@@ -2,22 +2,31 @@ import { spawn } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { checkCliFilter } from "./backend-router.mjs";
+import { rejectBlocked } from "./blocked-output.mjs";
 
 export function extractJsonFromText(content) {
   const trimmed = String(content ?? "").trim();
-  if (!trimmed) throw new Error("Model returned empty response.");
+  if (!trimmed) throw Object.assign(new Error("Model returned empty response."), { code: "EMPTY_MODEL_OUTPUT" });
   try {
     return JSON.parse(trimmed);
   } catch {
     const match = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
-    if (match) {
-      return JSON.parse(match[1]);
-    }
     const start = trimmed.indexOf("{");
     const end = trimmed.lastIndexOf("}");
-    if (start !== -1 && end > start) {
-      return JSON.parse(trimmed.slice(start, end + 1));
+    const candidate = match?.[1] ?? (start !== -1 && end > start ? trimmed.slice(start, end + 1) : null);
+    if (candidate !== null) {
+      // Preserve the page numbers in fenced JSON, even for a partial refusal.
+      try {
+        const value = JSON.parse(candidate);
+        rejectBlocked(trimmed.replace(candidate, ""));
+        return value;
+      } catch (error) {
+        rejectBlocked(trimmed);
+        throw error;
+      }
     }
+    rejectBlocked(trimmed);
     throw new Error(`Failed to parse JSON from CLI output:\n${trimmed.slice(0, 500)}`);
   }
 }
@@ -85,6 +94,11 @@ function runCommand(command, args, { cwd, stdinText = null, shell = false } = {}
       reject(new Error(`Failed to launch "${command}": ${err.message}`));
     });
     child.on("close", (code) => {
+      try {
+        if (code !== 0 || !stdout.trim()) rejectBlocked([stdout, stderr]);
+        checkCliFilter(stdout, stderr, code);
+      }
+      catch (error) { reject(error); return; }
       if (code !== 0) {
         reject(
           new Error(

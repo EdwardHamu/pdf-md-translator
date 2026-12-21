@@ -1,5 +1,7 @@
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
+import { normalizeUmiOcr } from "./umi-ocr.mjs";
+import { normalizePageDetection } from "./page-detection.mjs";
 
 async function fileExists(filePath) {
   try {
@@ -42,6 +44,28 @@ function pick(...values) {
     if (v !== undefined && v !== null && v !== "") return v;
   }
   return null;
+}
+
+export function resolveContentFilterFallback(backend, config, fallbackModel) {
+  if (config == null || config === false) return null;
+  if (typeof config !== "object" || Array.isArray(config) ||
+      (config.enabled !== undefined && typeof config.enabled !== "boolean")) {
+    throw new Error("Invalid contentFilterFallback configuration");
+  }
+  if (config.enabled === false) return null;
+  const { cooldownMinutes = 15, backends = { pi: "agy", agy: "pi", api: "pi" } } = config;
+  if (!Number.isSafeInteger(cooldownMinutes) || cooldownMinutes < 1 || cooldownMinutes > 1440) {
+    throw new Error("contentFilterFallback.cooldownMinutes must be 1..1440");
+  }
+  const names = ["api", "pi", "agy"];
+  if (!backends || typeof backends !== "object" || Array.isArray(backends) ||
+      Object.entries(backends).some(([from, to]) => !names.includes(from) || !names.includes(to) || to === from)) {
+    throw new Error("contentFilterFallback.backends must map distinct api, pi or agy backends");
+  }
+  const target = backends[backend];
+  if (!target) return null;
+  const envKey = target === "api" ? "OPENAI_MODEL" : target.toUpperCase() + "_MODEL";
+  return { backend: target, cooldownMinutes, model: pick(fallbackModel?.[target], process.env[envKey], target === "api" ? "gpt-4o" : null) };
 }
 
 const comicToggles = [
@@ -225,6 +249,10 @@ export function resolveRuntimeOptions(flags = {}, fileConfig = {}) {
 
   return {
     backend,
+    umiOcr: normalizeUmiOcr(fileConfig.umiOcr),
+    pageDetection: normalizePageDetection(fileConfig.pageDetection),
+    fallback: resolveContentFilterFallback(backend, fileConfig.contentFilterFallback,
+      { api: apiCfg.model, pi: piCfg.model, agy: agyCfg.model }),
     input: pick(flags.input, fileConfig.input),
     workdir: pick(flags.workdir, fileConfig.workdir),
     out: pick(flags.out, fileConfig.out),

@@ -1,5 +1,26 @@
 {
   "backend": "pi",
+  "pageDetection": {
+    "enabled": true,
+    "preserveFullPageImages": true,
+    "preserveImageWithSparseText": true,
+    "includeImageOcrText": true,
+    "fallbackToFullPageImage": true,
+    "markUncertainPages": true,
+    "imageMaxEdge": 3000
+  },
+  "umiOcr": {
+    "enabled": false,
+    "directory": "D:/Software/umi_orc/Umi-OCR_Paddle_v2.1.5",
+    "language": "en",
+    "minConfidence": 0.8,
+    "timeoutSeconds": 90
+  },
+  "contentFilterFallback": {
+    "enabled": true,
+    "cooldownMinutes": 15,
+    "backends": { "pi": "agy", "agy": "pi", "api": "pi" }
+  },
   "input": "",
   "workdir": "",
   "mode": "comic",
@@ -70,6 +91,8 @@
     "bin": "pi.cmd",
     "provider": "",
     "model": "anthropic/claude-sonnet-4-5",
+    "model": "gx-local/gpt-6.2-sol",
+    "model": "a6-gpt/grok-4.7",
     "thinking": "medium"
   }
 }
